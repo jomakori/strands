@@ -282,7 +282,7 @@ impl Harness {
         })
     }
 
-    async fn count(&self, user: &TestUser, sql: &str) -> i64 {
+    async fn count(&self, user: &TestUser, sql: &'static str) -> i64 {
         sqlx::query_scalar(sql)
             .bind(user.id)
             .fetch_one(&self.pool)

@@ -354,9 +354,10 @@ impl Harness {
     }
 
     async fn count(&self, table: &str, user_id: UserId) -> i64 {
-        // `table` is a literal from this file, never user input.
+        // `table` is a literal from this file, never user input: the
+        // interpolation is audited here, not sanitized by sqlx.
         let sql = format!("SELECT count(*) FROM {table} WHERE user_id = $1");
-        sqlx::query_scalar(&sql)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(user_id)
             .fetch_one(&self.pool)
             .await
