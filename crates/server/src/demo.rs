@@ -738,7 +738,7 @@ mod tests {
         }
     }
 
-    async fn count(pool: &PgPool, sql: &str, user_id: UserId) -> i64 {
+    async fn count(pool: &PgPool, sql: &'static str, user_id: UserId) -> i64 {
         sqlx::query_scalar(sql)
             .bind(user_id)
             .fetch_one(pool)
