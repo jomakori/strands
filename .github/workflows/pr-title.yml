@@ -1,0 +1,32 @@
+name: pr-title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-title:
+    name: Lint Pull Request Title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check the title reads like a conventional commit
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          pattern='^(feat|fix|perf|refactor|deps|chore|ci|docs|test|build|revert)(\([a-z0-9][a-z0-9._-]*\))?!?: .+$'
+          if [[ ! "$TITLE" =~ $pattern ]]; then
+            echo "::error::The pull request title must read like a conventional commit, for example: fix(exec): keep the shell attached after a resize. The squash commit carries this title into main and svu derives the release version from it."
+            exit 1
+          fi
+          echo "Title is a conventional commit: $TITLE"
