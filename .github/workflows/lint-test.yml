@@ -145,6 +145,11 @@ jobs:
           STRANDS_TEST_REQUIRE_DB: "1"
         run: cargo test --package strands-server --test connector_registry --test photos_picker
 
+      - name: Run the connector item and import job acceptance tests
+        env:
+          STRANDS_TEST_REQUIRE_DB: "1"
+        run: cargo test --package strands-server --test connector_items_endpoints --test import_jobs
+
       - name: Run the staging demo mode acceptance tests
         env:
           STRANDS_TEST_REQUIRE_DB: "1"

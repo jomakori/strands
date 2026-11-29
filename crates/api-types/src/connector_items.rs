@@ -56,6 +56,8 @@ pub struct ConnectorImportItemResult {
 
 /// `POST /api/v1/connectors/{connector}/import` response: the per-item
 /// results plus the counts a client would otherwise have to tally itself.
+/// T35 moved the endpoint to a job handle ([`crate::ImportJobAccepted`]); this
+/// stays until the web import wizard reads the job instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorImportResult {
     pub results: Vec<ConnectorImportItemResult>,

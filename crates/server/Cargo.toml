@@ -35,7 +35,9 @@ strands-api-types = { path = "../api-types" }
 strands-connector-photos = { path = "../connector-photos" }
 strands-core = { path = "../core" }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
+# `rt-multi-thread`/`net`/`macros` for the server; `sync` for the wake-up notes
+# the job tests sync on, `time` for the item-boundary sleeps the runner uses.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
 # `util` for `ServiceExt::oneshot`: the bundle is served by driving
 # tower-http's `ServeDir`/`ServeFile` from a handler, which is what gets the
 # content type, conditional requests and traversal refusal right (T20a).

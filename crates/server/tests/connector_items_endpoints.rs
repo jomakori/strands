@@ -252,6 +252,28 @@ async fn post_json(app: &Router, user: &TestUser, path: &str, body: Value) -> (S
     body_json(response).await
 }
 
+/// Wait for a job the test just started and return its `state` and `imported`.
+async fn settled_job(pool: &PgPool, accepted: &Value) -> Value {
+    let job_id = accepted["job_id"]
+        .as_str()
+        .expect("job id in the accepted body")
+        .parse::<Uuid>()
+        .expect("job id is a uuid");
+    for _ in 0..400 {
+        let row: (String, i32) =
+            sqlx::query_as("SELECT state::text, imported FROM jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_one(pool)
+                .await
+                .expect("read job");
+        if matches!(row.0.as_str(), "completed" | "failed" | "cancelled") {
+            return json!({ "state": row.0, "imported": row.1 });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("job {job_id} never settled");
+}
+
 #[tokio::test]
 async fn unknown_connector_is_404_on_all_three_routes() {
     let Some(pool) = common::connect("connector_items_endpoints").await else {
@@ -273,6 +295,27 @@ async fn unknown_connector_is_404_on_all_three_routes() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _) = get(&app, &user, "/api/v1/connectors/nope/history").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let unknown_job = uuid::Uuid::new_v4();
+    let (status, _) = get(
+        &app,
+        &user,
+        &format!("/api/v1/connectors/nope/jobs/{unknown_job}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = get(&app, &user, "/api/v1/connectors/nope/jobs/latest").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = post_json(
+        &app,
+        &user,
+        &format!("/api/v1/connectors/nope/jobs/{unknown_job}/cancel"),
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -315,20 +358,18 @@ async fn preview_import_history_cycle() {
         "{items:?}"
     );
 
-    // First run: import item-1 only.
-    let (status, result) = post_json(
+    // First run: import item-1 only. T35 answers with the job, so wait for it.
+    let (status, accepted) = post_json(
         &app,
         &user,
         "/api/v1/connectors/test-ledger/import",
         json!({ "item_keys": ["item-1"] }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["imported"], 1);
-    assert_eq!(result["skipped"], 0);
-    assert_eq!(result["failed"], 0);
-    assert_eq!(result["results"][0]["item_key"], "item-1");
-    assert_eq!(result["results"][0]["outcome"], "imported");
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = settled_job(&pool, &accepted).await;
+    assert_eq!(job["state"], "completed", "{job}");
+    assert_eq!(job["imported"], 1, "{job}");
 
     // Push that run's row an hour into the past so it lands in a different
     // `date_trunc('second', ...)` bucket than the second run below — the
@@ -343,18 +384,18 @@ async fn preview_import_history_cycle() {
     .await
     .expect("age the first run's row");
 
-    // Re-importing the same key reports it as skipped, writes nothing new.
-    let (status, result) = post_json(
+    // Re-importing the same key writes nothing, so the job reports none.
+    let (status, accepted) = post_json(
         &app,
         &user,
         "/api/v1/connectors/test-ledger/import",
         json!({ "item_keys": ["item-1"] }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["imported"], 0);
-    assert_eq!(result["skipped"], 1);
-    assert_eq!(result["results"][0]["outcome"], "skipped_already_imported");
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = settled_job(&pool, &accepted).await;
+    assert_eq!(job["state"], "completed", "{job}");
+    assert_eq!(job["imported"], 0, "{job}");
 
     // Preview now reports item-1 as already imported, item-2 still fresh.
     let (_, preview) = get(&app, &user, "/api/v1/connectors/test-ledger/preview").await;
@@ -371,16 +412,16 @@ async fn preview_import_history_cycle() {
     assert_eq!(item2["already_imported"].as_bool(), Some(false));
 
     // Second run: import item-2, a genuinely new key.
-    let (status, result) = post_json(
+    let (status, accepted) = post_json(
         &app,
         &user,
         "/api/v1/connectors/test-ledger/import",
         json!({ "item_keys": ["item-2"] }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["imported"], 1);
-    assert_eq!(result["skipped"], 0);
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let job = settled_job(&pool, &accepted).await;
+    assert_eq!(job["imported"], 1, "{job}");
 
     // History shows both runs, each with exactly one imported row.
     let (status, history) = get(&app, &user, "/api/v1/connectors/test-ledger/history").await;

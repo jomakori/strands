@@ -15,7 +15,8 @@ pub use connector::{
     Registry,
 };
 pub use db::{
-    ConnectorStatus, ImportRunState, JobKind, JobState, NoteKind, SummaryPreset, SummaryState,
+    ConnectorStatus, ImportRunState, JobIssueLevel, JobKind, JobPhase, JobPhaseState, JobState,
+    NoteKind, SummaryPreset, SummaryState,
 };
 pub use error::ValidationError;
 pub use ids::{
