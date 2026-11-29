@@ -11,6 +11,7 @@ mod category;
 mod connector;
 mod connector_items;
 mod gmaps;
+mod import_job;
 mod ingest;
 mod link;
 mod me;
@@ -33,6 +34,10 @@ pub use connector_items::{
     ConnectorImportRequest, ConnectorImportResult, ConnectorPreview, ConnectorPreviewItem,
 };
 pub use gmaps::{GmapsFormat, GmapsIngestResult, PlaceEnrichment, PlaceListSummary, PlaceSummary};
+pub use import_job::{
+    ImportJob, ImportJobAccepted, ImportJobIssue, ImportJobIssueLevel, ImportJobPhase,
+    ImportJobPhaseName, ImportJobPhaseState, ImportJobRequest, ImportJobStatus,
+};
 pub use ingest::{IngestItem, IngestRequest, IngestResult};
 pub use link::{JudgeLinksResponse, LinkSummary};
 pub use me::Profile;

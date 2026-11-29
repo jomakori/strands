@@ -73,6 +73,7 @@ pub enum JobKind {
 }
 
 /// Mirrors the Postgres `job_state` enum (spec §6 `jobs.state`, D13).
+/// `Cancelled` was added by T35 for the job progress view's cancel action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "job_state", rename_all = "snake_case")]
@@ -81,6 +82,39 @@ pub enum JobState {
     Running,
     Completed,
     Failed,
+    Cancelled,
+}
+
+/// Mirrors the Postgres `job_phase` enum (`job_phases.phase`, T35): the three
+/// phases an import job reports progress for, in execution order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "job_phase", rename_all = "snake_case")]
+pub enum JobPhase {
+    Connect,
+    Import,
+    Summarize,
+}
+
+/// Mirrors the Postgres `job_phase_state` enum (`job_phases.state`, T35).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "job_phase_state", rename_all = "snake_case")]
+pub enum JobPhaseState {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Mirrors the Postgres `job_issue_level` enum (`job_issues.level`, T35).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "job_issue_level", rename_all = "snake_case")]
+pub enum JobIssueLevel {
+    Warn,
+    Error,
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 //! whose own status check fails still answers with its own row (list) or its
 //! own body (single lookup) — never a 500 that takes the rest down with it.
 
+mod jobs;
 pub mod ledger;
 mod photos;
 mod photos_connect;
@@ -23,16 +24,17 @@ use axum::Json;
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use sqlx::PgPool;
 use strands_api_types::{
-    ConnectorHistory, ConnectorHistoryRun, ConnectorImportItemResult, ConnectorImportOutcome,
-    ConnectorImportRequest, ConnectorImportResult, ConnectorPreview, ConnectorPreviewItem,
-    ConnectorStatus as WireStatus, ConnectorSummary,
+    ConnectorHistory, ConnectorHistoryRun, ConnectorPreview, ConnectorPreviewItem,
+    ConnectorStatus as WireStatus, ConnectorSummary, ImportJob, ImportJobAccepted,
+    ImportJobRequest,
 };
 use strands_core::ConnectorStatus;
 use strands_core::Registry;
-use strands_core::connector::{Connector, ConnectorReport, ImportOutcome};
+use strands_core::connector::{Connector, ConnectorReport};
 use uuid::Uuid;
 
 use crate::app::AppState;
@@ -51,6 +53,15 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/connectors/{id}/preview", get(connector_preview))
         .route("/api/v1/connectors/{id}/import", post(connector_import))
         .route("/api/v1/connectors/{id}/history", get(connector_history))
+        .route(
+            "/api/v1/connectors/{id}/jobs/latest",
+            get(connector_job_latest),
+        )
+        .route("/api/v1/connectors/{id}/jobs/{job_id}", get(connector_job))
+        .route(
+            "/api/v1/connectors/{id}/jobs/{job_id}/cancel",
+            post(connector_job_cancel),
+        )
         // The Google Photos grant lives beside the registry because it is the
         // only connector with a real OAuth flow so far (ticket B2).
         .merge(photos_connect::routes())
@@ -213,56 +224,77 @@ pub async fn connector_preview(
     }))
 }
 
-/// Import exactly the requested item keys. An empty selection is a client
-/// mistake (nothing to do), not a vacuous success, so it is rejected with
-/// `400` before the connector is even asked.
+/// Start an import: record the job, hand the work to the background runner and
+/// answer with the job id. An empty selection is a client mistake (nothing to
+/// do), not a vacuous success, so it is rejected with `400` before the
+/// connector is even asked.
 pub async fn connector_import(
     State(state): State<AppState>,
     user: CurrentUser,
     Path(id): Path<String>,
-    payload: Result<Json<ConnectorImportRequest>, JsonRejection>,
-) -> Result<Json<ConnectorImportResult>, AppError> {
-    let connector = state.registry.get(&id).ok_or(AppError::NotFound)?;
+    payload: Result<Json<ImportJobRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ImportJobAccepted>), AppError> {
+    state.registry.get(&id).ok_or(AppError::NotFound)?;
     let Json(request) = payload.map_err(|_| AppError::BadRequest("invalid import body".into()))?;
     if request.item_keys.is_empty() {
         return Err(AppError::BadRequest("item_keys must not be empty".into()));
     }
 
-    let outcomes = connector.import(user.id, request.item_keys).await?;
+    let job_id = jobs::enqueue(
+        &state.pool,
+        user.id,
+        &id,
+        request.container.as_deref(),
+        &request.item_keys,
+    )
+    .await?;
 
-    let mut imported = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
-    let results = outcomes
-        .into_iter()
-        .map(|result| {
-            let outcome = match result.outcome {
-                ImportOutcome::Imported => {
-                    imported += 1;
-                    ConnectorImportOutcome::Imported
-                }
-                ImportOutcome::SkippedAlreadyImported => {
-                    skipped += 1;
-                    ConnectorImportOutcome::SkippedAlreadyImported
-                }
-                ImportOutcome::Failed(reason) => {
-                    failed += 1;
-                    ConnectorImportOutcome::Failed { reason }
-                }
-            };
-            ConnectorImportItemResult {
-                item_key: result.item_key,
-                outcome,
-            }
-        })
-        .collect();
+    // The run outlives the request: the client follows the job from here (T35).
+    let pool = state.pool.clone();
+    let registry = Arc::clone(&state.registry);
+    let connector_id = id.clone();
+    let user_id = user.id;
+    let item_keys = request.item_keys;
+    tokio::spawn(async move {
+        if let Some(connector) = registry.get(&connector_id) {
+            jobs::run(&pool, connector, job_id, user_id, &item_keys).await;
+        }
+    });
 
-    Ok(Json(ConnectorImportResult {
-        results,
-        imported,
-        skipped,
-        failed,
-    }))
+    Ok((StatusCode::ACCEPTED, Json(ImportJobAccepted { job_id })))
+}
+
+/// `GET /api/v1/connectors/{id}/jobs/{job_id}` — one job with its phases and
+/// issues (T35).
+pub async fn connector_job(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((id, job_id)): Path<(String, Uuid)>,
+) -> Result<Json<ImportJob>, AppError> {
+    state.registry.get(&id).ok_or(AppError::NotFound)?;
+    Ok(Json(jobs::header(&state.pool, user.id, &id, job_id).await?))
+}
+
+/// `GET /api/v1/connectors/{id}/jobs/latest` — the newest job for this
+/// connector, so a reload restores the view (T35).
+pub async fn connector_job_latest(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<ImportJob>, AppError> {
+    state.registry.get(&id).ok_or(AppError::NotFound)?;
+    Ok(Json(jobs::latest(&state.pool, user.id, &id).await?))
+}
+
+/// `POST /api/v1/connectors/{id}/jobs/{job_id}/cancel` — stop at the next item
+/// boundary, keeping what already landed (T35).
+pub async fn connector_job_cancel(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((id, job_id)): Path<(String, Uuid)>,
+) -> Result<Json<ImportJob>, AppError> {
+    state.registry.get(&id).ok_or(AppError::NotFound)?;
+    Ok(Json(jobs::cancel(&state.pool, user.id, &id, job_id).await?))
 }
 
 /// This user's import runs for `connector`, newest first (see
