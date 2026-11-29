@@ -259,20 +259,19 @@ async fn set_counters(
     imported: i32,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE job_phases SET done = $4 WHERE job_id = $1 AND user_id = $2 AND phase = $3",
+        "WITH phase AS ( \
+           UPDATE job_phases SET done = $4 \
+           WHERE job_id = $1 AND user_id = $2 AND phase = $3 \
+           RETURNING job_id) \
+         UPDATE jobs SET imported = $5 WHERE id = $1 AND user_id = $2",
     )
     .bind(job_id)
     .bind(user)
     .bind(JobPhase::Import)
     .bind(done)
+    .bind(imported)
     .execute(pool)
     .await?;
-    sqlx::query("UPDATE jobs SET imported = $3 WHERE id = $1 AND user_id = $2")
-        .bind(job_id)
-        .bind(user)
-        .bind(imported)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 

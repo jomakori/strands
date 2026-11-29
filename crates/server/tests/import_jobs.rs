@@ -205,7 +205,6 @@ fn app(pool: &PgPool, hold: Arc<Hold>) -> Router {
 }
 
 struct TestUser {
-    id: Uuid,
     cookie: String,
 }
 
@@ -227,7 +226,6 @@ async fn user(pool: &PgPool, label: &str) -> TestUser {
         .await
         .expect("insert test session");
     TestUser {
-        id: user_id,
         cookie: format!("strands_session={session_id}"),
     }
 }
@@ -475,7 +473,7 @@ async fn cancel_stops_at_the_next_item_boundary_and_keeps_landed_rows() {
         &user,
         &job_path(job_id),
         "the in-flight item finishes",
-        |job| job["phases"][1]["done"] == 2,
+        |job| job["phases"][1]["state"] == "cancelled",
     )
     .await;
     assert_eq!(job["status"], "cancelled", "{job}");
