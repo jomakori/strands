@@ -525,8 +525,8 @@ async fn latest_returns_the_newest_job_and_ignores_other_users() {
         return;
     };
     let app = app(&pool, Arc::new(Hold::default()));
-    let user = user(&pool, "latest").await;
     let other = user(&pool, "latest-other").await;
+    let user = user(&pool, "latest").await;
 
     let first = start_import(&app, &user, &["item-1"]).await;
     wait_for(&app, &user, &job_path(first), "first job", |job| {
