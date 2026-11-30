@@ -10,7 +10,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use strands_api_types::WhatsAppImportReport;
 use strands_core::UserId;
 
 use crate::auth::identity::BoxFuture;

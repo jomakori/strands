@@ -191,6 +191,7 @@ async fn drain_into_notes(
         });
     }
 
+    let chats_skipped = bridge::report_skipped(&selection, allowlist_empty);
     let stored = store::chats(&state.pool, user_id).await?;
     let category_id = current_category(&state.pool, user_id).await?;
     let batches: Vec<(StoredChat, Vec<BufferedMessage>)> = selection
@@ -219,7 +220,7 @@ async fn drain_into_notes(
     Ok(WhatsAppImportReport {
         notes_created: written.notes_created,
         chats_imported,
-        chats_skipped: bridge::report_skipped(&selection, allowlist_empty),
+        chats_skipped,
         media_skipped: written.media_skipped,
         allowlist_empty,
     })
