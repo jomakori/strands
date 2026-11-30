@@ -1,9 +1,10 @@
-//! The three auth endpoints (ticket T3).
+//! The three auth endpoints.
 //!
 //! ```text
 //! GET  /auth/google            → 303 to the provider's consent screen
 //! GET  /auth/google/callback   → exchange the code, set the session cookie, 303 back to the
-//!                                route the visitor asked for ("\/" when they did not ask)
+//!                                route the visitor asked for, or finish a connector
+//!                                connect ("/" when they did not ask)
 //! POST /auth/logout            → 204, session deleted and cookie cleared
 //! ```
 //!
@@ -135,6 +136,20 @@ pub async fn callback(
     // Read before anything consumes the request: where this visitor was headed when they hit
     // the gate, if they came from a deep link.
     let return_to = after_sign_in_path_from_headers(&headers).unwrap_or_else(|| "/".to_owned());
+
+    // Google matches the redirect URI byte for byte, so a connector returns here
+    // too: there is no second callback to register.
+    if let Some(state_token) = query.state.as_deref().filter(|token| !token.is_empty())
+        && let Some(pending) = crate::oauth::take_connect(&state.pool, state_token).await?
+    {
+        return crate::connectors::finish_connect(
+            &state,
+            pending,
+            query.code.as_deref(),
+            query.error.as_deref(),
+        )
+        .await;
+    }
 
     if let Some(error) = query.error.filter(|error| !error.is_empty()) {
         return Err(AuthError::Denied(error).into());

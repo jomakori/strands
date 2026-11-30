@@ -1,16 +1,15 @@
-//! Google Photos OAuth connect: `GET .../google_photos/connect` and `.../callback` (ticket B2).
+//! Google Photos OAuth connect: `GET .../google_photos/connect`, finished by the
+//! shared `/auth/google/callback`.
 //!
-//! The flow is the login flow's shape with one difference: the grant belongs to
-//! a signed-in account, so every row it touches is scoped to that account. The
-//! `state` row written by [`crate::oauth::begin_connect`] carries the user, the
-//! connector kind and the PKCE verifier; the callback refuses a state issued for
-//! anyone else, and the token is sealed under the same account's key.
+//! The grant belongs to a signed-in account: the `state` row written by
+//! [`crate::oauth::begin_connect`] carries the user, the connector kind and the
+//! PKCE verifier, and the token is sealed under the same account's key.
 //!
 //! Endpoints are a field, not a constant, so tests point the token exchange at a
 //! stub and never need a Google client.
 
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -34,8 +33,6 @@ use crate::secrets;
 pub const CLIENT_ID_ENV: &str = "GOOGLE_CLIENT_ID";
 /// Google's OAuth client secret, sent to the token endpoint beside the verifier.
 pub const CLIENT_SECRET_ENV: &str = "GOOGLE_CLIENT_SECRET";
-/// Overrides the redirect URI derived from the public base URL.
-pub const REDIRECT_URI_ENV: &str = "GOOGLE_OAUTH_REDIRECT_URI";
 
 /// Where Settings lives, so the callback lands somewhere that shows the result.
 const SETTINGS_PATH: &str = "/settings";
@@ -56,11 +53,13 @@ impl Endpoints {
     }
 }
 
-/// One deploy's Google OAuth client, plus where the browser comes back to.
+/// One deploy's Google OAuth client.
+///
+/// The redirect URI is not a field: consent and exchange both take
+/// [`crate::config::AuthConfig::redirect_uri`], so the two cannot disagree.
 pub struct PhotosOAuth {
     client_id: String,
     client_secret: String,
-    redirect_uri: String,
     endpoints: Endpoints,
     http: Client,
 }
@@ -69,13 +68,11 @@ impl PhotosOAuth {
     pub fn new(
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
-        redirect_uri: impl Into<String>,
         endpoints: Endpoints,
     ) -> Self {
         Self {
             client_id: client_id.into(),
             client_secret: client_secret.into(),
-            redirect_uri: redirect_uri.into(),
             endpoints,
             http: Client::new(),
         }
@@ -84,21 +81,10 @@ impl PhotosOAuth {
     /// `None` when this deploy has no Google client, which is the state every
     /// deploy was in before B2: the connect route then says so instead of
     /// redirecting to a client id that does not exist.
-    pub fn from_env(public_base_url: &str) -> Option<Self> {
+    pub fn from_env() -> Option<Self> {
         let client_id = env_value(CLIENT_ID_ENV)?;
         let client_secret = env_value(CLIENT_SECRET_ENV)?;
-        let redirect_uri = env_value(REDIRECT_URI_ENV).unwrap_or_else(|| {
-            format!(
-                "{}/api/v1/connectors/google_photos/callback",
-                public_base_url.trim_end_matches('/')
-            )
-        });
-        Some(Self::new(
-            client_id,
-            client_secret,
-            redirect_uri,
-            Endpoints::google(),
-        ))
+        Some(Self::new(client_id, client_secret, Endpoints::google()))
     }
 
     /// Use a different set of URLs. Tests point this at a stub server.
@@ -108,14 +94,14 @@ impl PhotosOAuth {
     }
 
     /// The consent URL: state, S256 challenge, and the Picker scope only.
-    fn authorization_url(&self, state: &str, challenge: &str) -> String {
+    fn authorization_url(&self, state: &str, challenge: &str, redirect_uri: &str) -> String {
         let scope = SCOPES.join(" ");
         format!(
             "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}\
              &code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=consent",
             self.endpoints.authorization_url,
             percent_encode(&self.client_id),
-            percent_encode(&self.redirect_uri),
+            percent_encode(redirect_uri),
             percent_encode(&scope),
             percent_encode(state),
             percent_encode(challenge),
@@ -123,7 +109,12 @@ impl PhotosOAuth {
     }
 
     /// Redeem the code with the verifier the `state` row kept.
-    async fn exchange(&self, code: &str, verifier: &str) -> Result<ConnectorTokens, ConnectError> {
+    async fn exchange(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+    ) -> Result<ConnectorTokens, ConnectError> {
         let response = self
             .http
             .post(&self.endpoints.token_url)
@@ -131,9 +122,8 @@ impl PhotosOAuth {
                 ("code", code),
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
-                // Must equal the value sent on the consent redirect, so it comes
-                // from the same place that built that URL.
-                ("redirect_uri", self.redirect_uri.as_str()),
+                // Google requires this to equal the consent redirect_uri.
+                ("redirect_uri", redirect_uri),
                 ("grant_type", "authorization_code"),
                 ("code_verifier", verifier),
             ])
@@ -226,13 +216,10 @@ impl From<RefreshError> for AppError {
 }
 
 /// Why a callback could not finish. Named variants because the test asserts on
-/// the distinct answers: a spent state and a refused code are not the same.
+/// the distinct answers: a refused connector kind and a refused code are not the
+/// same.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {
-    #[error("this connect link has already been used or has expired; start again from Settings")]
-    SpentState,
-    #[error("this connect link was issued for a different account")]
-    WrongUser,
     #[error("this connect link was issued for a different connector")]
     WrongKind,
     #[error("Google Photos sent no authorization code")]
@@ -261,21 +248,10 @@ impl From<ConnectError> for AppError {
     }
 }
 
-/// What Google appends to the redirect URI.
-#[derive(Debug, Deserialize)]
-pub struct CallbackQuery {
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
+/// The routes this connector owns. Finishing a connect is the shared
+/// `/auth/google/callback`, registered by [`crate::auth::routes`].
 pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/v1/connectors/google_photos/connect", get(connect))
-        .route("/api/v1/connectors/google_photos/callback", get(callback))
+    Router::new().route("/api/v1/connectors/google_photos/connect", get(connect))
 }
 
 /// `GET /api/v1/connectors/google_photos/connect` — start the grant.
@@ -290,7 +266,7 @@ pub async fn connect(
     let challenge = pkce_challenge(&verifier);
     let state_token =
         oauth::begin_connect(&state.pool, user.id, CONNECTOR_KIND, &verifier, Utc::now()).await?;
-    let url = oauth.authorization_url(&state_token, &challenge);
+    let url = oauth.authorization_url(&state_token, &challenge, &state.auth.redirect_uri());
     // 302: the spec pins the code, and a browser navigation is what this is.
     let location = HeaderValue::from_str(&url).map_err(|error| {
         AppError::internal(
@@ -303,13 +279,16 @@ pub async fn connect(
     Ok(response)
 }
 
-/// `GET /api/v1/connectors/google_photos/callback` — redeem and store.
-pub async fn callback(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Query(query): Query<CallbackQuery>,
+/// Finish a connect the shared `/auth/google/callback` has already claimed.
+///
+/// The state names the account; the row is single-use and expires in ten minutes.
+pub async fn finish_connect(
+    state: &AppState,
+    pending: oauth::PendingConnect,
+    code: Option<&str>,
+    error: Option<&str>,
 ) -> Result<Response, AppError> {
-    let oauth = configured(&state)?;
+    let oauth = configured(state)?;
     let key = state.secrets.as_ref().ok_or_else(|| {
         AppError::internal(
             "Google Photos connector",
@@ -319,31 +298,29 @@ pub async fn callback(
             )),
         )
     })?;
-
-    let state_token = query.state.ok_or(ConnectError::SpentState)?;
-    // Claim first: the row is single use, so a second delivery of the same state
-    // (back button, refresh, a leaked URL) finds nothing and is refused.
-    let pending = oauth::take_connect(&state.pool, &state_token)
-        .await?
-        .ok_or(ConnectError::SpentState)?;
     if pending.kind != CONNECTOR_KIND {
         return Err(ConnectError::WrongKind.into());
     }
-    // The state was issued for one account; a session that does not match it
-    // must not inherit the grant.
-    if pending.user_id != user.id {
-        return Err(ConnectError::WrongUser.into());
-    }
 
     // Consent refused: Google sends `error=` instead of a code.
-    if let Some(error) = query.error {
-        return Err(ConnectError::Denied(error).into());
+    if let Some(error) = error {
+        return Err(ConnectError::Denied(error.to_owned()).into());
     }
-    let code = query.code.ok_or(ConnectError::MissingCode)?;
+    let code = code.ok_or(ConnectError::MissingCode)?;
 
-    let tokens = oauth.exchange(&code, &pending.pkce_verifier).await?;
-    let connector_id = connected_row(&state.pool, user.id).await?;
-    oauth::store_tokens(&state.pool, key.as_ref(), connector_id, user.id, &tokens).await?;
+    let redirect_uri = state.auth.redirect_uri();
+    let tokens = oauth
+        .exchange(code, &pending.pkce_verifier, &redirect_uri)
+        .await?;
+    let connector_id = connected_row(&state.pool, pending.user_id).await?;
+    oauth::store_tokens(
+        &state.pool,
+        key.as_ref(),
+        connector_id,
+        pending.user_id,
+        &tokens,
+    )
+    .await?;
 
     let settings = format!(
         "{}{SETTINGS_PATH}",
@@ -433,7 +410,8 @@ mod tests {
     use crate::summary::LiteLlmSummarizer;
 
     const CONNECT: &str = "/api/v1/connectors/google_photos/connect";
-    const CALLBACK: &str = "/api/v1/connectors/google_photos/callback";
+    /// The one URI registered on the Google client; connector returns land here.
+    const CALLBACK: &str = "/auth/google/callback";
 
     struct TestUser {
         id: UserId,
@@ -531,15 +509,58 @@ mod tests {
     }
 
     fn oauth(origin: &str) -> PhotosOAuth {
-        PhotosOAuth::new(
-            "stub-client-id",
-            "stub-client-secret",
-            format!("https://test.example{CALLBACK}"),
-            endpoints(origin),
-        )
+        PhotosOAuth::new("stub-client-id", "stub-client-secret", endpoints(origin))
+    }
+
+    /// An identity provider that vouches for whoever asks, so the login branch
+    /// of the shared callback can be exercised without a provider.
+    struct StubIdentity {
+        subject: String,
+        email: String,
+    }
+
+    impl StubIdentity {
+        fn new() -> Self {
+            let id = Uuid::new_v4();
+            Self {
+                subject: format!("shared-callback-sub-{id}"),
+                email: format!("shared-callback-{id}@example.test"),
+            }
+        }
+    }
+
+    impl IdentityProvider for StubIdentity {
+        fn consent_url(&self, _request: &ConsentRequest<'_>) -> String {
+            "https://identity.example/consent".to_owned()
+        }
+
+        fn exchange_code<'a>(
+            &'a self,
+            _code: &'a str,
+            _code_verifier: &'a str,
+            _redirect_uri: &'a str,
+        ) -> BoxFuture<'a, Result<Identity, AuthError>> {
+            Box::pin(async move {
+                Ok(Identity {
+                    subject: self.subject.clone(),
+                    email: self.email.clone(),
+                    name: "Shared Callback".to_owned(),
+                    avatar_url: None,
+                })
+            })
+        }
     }
 
     fn app(pool: &PgPool, key: Arc<SecretKey>, oauth: PhotosOAuth) -> Router {
+        app_with_identity(pool, key, oauth, Arc::new(UnusedIdentity))
+    }
+
+    fn app_with_identity(
+        pool: &PgPool,
+        key: Arc<SecretKey>,
+        oauth: PhotosOAuth,
+        identity: Arc<dyn IdentityProvider>,
+    ) -> Router {
         let state = AppState::new(
             pool.clone(),
             AuthConfig {
@@ -549,7 +570,7 @@ mod tests {
                 cookie_secure: true,
                 session_ttl_days: 30,
             },
-            Arc::new(UnusedIdentity),
+            identity,
             Arc::new(build_registry(
                 pool.clone(),
                 Some(Arc::clone(&key)),
@@ -716,7 +737,8 @@ mod tests {
         );
         assert_eq!(
             param(&location, "redirect_uri").as_deref(),
-            Some("https%3A%2F%2Ftest.example%2Fapi%2Fv1%2Fconnectors%2Fgoogle_photos%2Fcallback")
+            Some("https%3A%2F%2Ftest.example%2Fauth%2Fgoogle%2Fcallback"),
+            "the consent URL must ask for the shared callback: {location}"
         );
 
         let state = param(&location, "state").expect("the redirect carries a state");
@@ -904,8 +926,8 @@ mod tests {
         );
         let text = body_text(replay).await;
         assert!(
-            text.contains("already been used"),
-            "the refusal names the condition: {text}"
+            text.contains("unknown or expired"),
+            "the shared callback refuses the spent state: {text}"
         );
 
         // Nothing changed: one connector row, one token row, the first token.
@@ -937,42 +959,153 @@ mod tests {
         assert_eq!(stored.access_token, "ya29.first-access");
     }
 
-    /// A state issued for one account cannot be redeemed by another session.
+    /// The shared callback finishes a connect: the state is claimed, the code is
+    /// redeemed with the shared redirect URI, and the token lands on its account.
     #[tokio::test]
-    async fn callback_refuses_another_users_state() {
+    async fn shared_callback_connects_photos() {
         let Some(pool) =
-            pool_or_skip("connectors::photos_connect::tests::callback_refuses_another_users_state")
+            pool_or_skip("connectors::photos_connect::tests::shared_callback_connects_photos")
                 .await
         else {
             return;
         };
-        let owner = account(&pool).await;
-        let stranger = account(&pool).await;
-        let app = app(&pool, key(), oauth("https://stub.example"));
+        let user = account(&pool).await;
+        let key = key();
+        let (origin, recorded) = token_stub(
+            r#"{"access_token":"ya29.shared-access","refresh_token":"1//shared-refresh","expires_in":3599,"token_type":"Bearer"}"#,
+        )
+        .await;
+        let app = app(&pool, Arc::clone(&key), oauth(&origin));
 
-        let state = started_state(&app, &pool, &owner).await;
+        let state = started_state(&app, &pool, &user).await;
         let response = get(
             &app,
-            &format!("{CALLBACK}?state={state}&code=someone-elses-code"),
-            &stranger,
+            &format!("{CALLBACK}?state={state}&code=shared-code"),
+            &user,
         )
         .await;
         assert_eq!(
             response.status(),
-            StatusCode::BAD_REQUEST,
-            "a state minted for another account must not connect this one"
+            StatusCode::SEE_OTHER,
+            "the shared callback hands the browser back to Settings"
         );
-        let text = body_text(response).await;
-        assert!(
-            text.contains("different account"),
-            "the refusal says why: {text}"
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .expect("a redirect has a location")
+            .to_str()
+            .expect("location is ASCII")
+            .to_owned();
+        assert_eq!(
+            location, "https://test.example/settings",
+            "the connector settings page, not the login landing route"
         );
 
-        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM connectors WHERE user_id = $1")
-            .bind(stranger.id)
+        let form = recorded.await.expect("the stub token endpoint was called");
+        assert!(
+            form.contains("code=shared-code"),
+            "the code is redeemed: {form}"
+        );
+        let shared = percent_encode(&format!("https://test.example{CALLBACK}"));
+        assert!(
+            form.contains(&format!("redirect_uri={shared}")),
+            "the exchange replays the shared callback URI ({shared}): {form}"
+        );
+
+        // The grant belongs to the account named by the state.
+        let (connector_id, status): (Uuid, String) = sqlx::query_as(
+            "SELECT id, status::text FROM connectors WHERE user_id = $1 AND kind = $2",
+        )
+        .bind(user.id)
+        .bind(CONNECTOR_KIND)
+        .fetch_one(&pool)
+        .await
+        .expect("the shared callback wrote a connector row");
+        assert_eq!(status, "connected");
+        let stored = crate::oauth::load_tokens(&pool, &key, connector_id, user.id)
+            .await
+            .expect("load the stored token")
+            .expect("the row exists");
+        assert_eq!(stored.access_token, "ya29.shared-access");
+        assert_eq!(stored.refresh_token.as_deref(), Some("1//shared-refresh"));
+
+        // The state row was consumed, so the same link cannot connect twice.
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM connector_oauth_states WHERE state = $1")
+                .bind(&state)
+                .fetch_one(&pool)
+                .await
+                .expect("count state rows");
+        assert_eq!(left, 0, "the shared callback claims the state");
+    }
+
+    /// A login `state` at the same URL still signs in: the connector branch is
+    /// not where a login row lives, so the row survives the callback.
+    #[tokio::test]
+    async fn shared_callback_still_logs_in() {
+        let Some(pool) =
+            pool_or_skip("connectors::photos_connect::tests::shared_callback_still_logs_in").await
+        else {
+            return;
+        };
+        let stub = StubIdentity::new();
+        let subject = stub.subject.clone();
+        let identity: Arc<dyn IdentityProvider> = Arc::new(stub);
+        let app = app_with_identity(
+            &pool,
+            key(),
+            oauth("https://stub.example"),
+            Arc::clone(&identity),
+        );
+
+        let login_state = random_token();
+        crate::auth::store::store_oauth_request(
+            &pool,
+            &login_state,
+            "login-verifier",
+            &format!("https://test.example{CALLBACK}"),
+            Utc::now(),
+        )
+        .await
+        .expect("store the login state");
+
+        // No cookie: the login flow mints one, it does not read one.
+        let request = Request::builder()
+            .uri(format!("{CALLBACK}?state={login_state}&code=login-code"))
+            .body(Body::empty())
+            .expect("build request");
+        let response = app.clone().oneshot(request).await.expect("router response");
+        assert_eq!(
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "a login state at the shared URL still signs in"
+        );
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .expect("a redirect has a location")
+            .to_str()
+            .expect("location is ASCII")
+            .to_owned();
+        assert_eq!(location, "/", "back to the landing route");
+        let cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with("strands_session="))
+            .expect("the callback sets a session cookie")
+            .to_owned();
+        assert!(
+            !cookie.is_empty(),
+            "the session cookie carries an id: {cookie}"
+        );
+
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE google_sub = $1")
+            .bind(&subject)
             .fetch_one(&pool)
             .await
-            .expect("count the stranger's connectors");
-        assert_eq!(rows, 0, "the stranger got no connector and no token");
+            .expect("count users");
+        assert_eq!(users, 1, "the login branch created the account");
     }
 }

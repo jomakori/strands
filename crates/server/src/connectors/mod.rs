@@ -15,6 +15,7 @@ mod whatsapp;
 
 pub use photos::PhotosConnector;
 pub use photos_connect::PhotosOAuth;
+pub(crate) use photos_connect::finish_connect;
 pub use photos_refresh::access_token as photos_access_token;
 pub use whatsapp::WhatsAppConnector;
 
@@ -62,8 +63,8 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/connectors/{id}/jobs/{job_id}/cancel",
             post(connector_job_cancel),
         )
-        // The Google Photos grant lives beside the registry because it is the
-        // only connector with a real OAuth flow so far (ticket B2).
+        // The Google Photos grant lives beside the registry: it is the only
+        // connector with an OAuth flow of its own.
         .merge(photos_connect::routes())
 }
 

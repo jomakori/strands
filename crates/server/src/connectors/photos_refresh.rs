@@ -394,7 +394,6 @@ mod tests {
         PhotosOAuth::new(
             "stub-client-id",
             "stub-client-secret",
-            "https://test.example/api/v1/connectors/google_photos/callback",
             Endpoints {
                 authorization_url: format!("{origin}/authorize"),
                 token_url: format!("{origin}/token"),
