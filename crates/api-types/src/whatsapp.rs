@@ -37,6 +37,11 @@ pub enum WhatsAppLinkState {
 }
 
 /// One chat as the phone reports it, plus whether this account allows it.
+///
+/// Rendered as the Choose step's chat list (mock v35: `pickBlock()`): the tick
+/// boxes toggle `allowed` through `PUT /api/v1/whatsapp/allowlist`, and this
+/// row carries only counts — never message bodies, which stay behind the
+/// allowlist gate even for the owning account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhatsAppChat {
     pub jid: String,
@@ -46,6 +51,11 @@ pub struct WhatsAppChat {
     pub allowed: bool,
     /// Messages the bridge has buffered for this chat, imported or not.
     pub buffered_messages: usize,
+    /// People in the chat: 2 for a 1:1 chat, the distinct senders this server
+    /// has observed for a group. The bridge never fetches a group's full
+    /// roster, so a group this account has not yet seen traffic from reports
+    /// its known lower bound, not a definitive member list.
+    pub member_count: usize,
 }
 
 /// `GET /api/v1/whatsapp`.
@@ -83,4 +93,63 @@ pub struct WhatsAppImportReport {
     /// therefore not imported. Attachments are never downloaded; counting them
     /// here keeps the skip visible instead of silent.
     pub media_skipped: usize,
+    /// True when the account's allowlist holds no chats at all (ticket STRD-65).
+    ///
+    /// The honest answer there is "nothing is picked yet", not a skip count:
+    /// `chats_skipped` would otherwise read like a fault when the real answer
+    /// is that the Choose step has not been used.
+    pub allowlist_empty: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_round_trips_through_json() {
+        let allowlist = WhatsAppAllowlist {
+            jids: vec!["15550100@s.whatsapp.net".to_owned()],
+        };
+        let json = serde_json::to_string(&allowlist).expect("serialize");
+        let back: WhatsAppAllowlist = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(allowlist, back);
+    }
+
+    #[test]
+    fn empty_allowlist_round_trips_through_json() {
+        let allowlist = WhatsAppAllowlist { jids: vec![] };
+        let json = serde_json::to_string(&allowlist).expect("serialize");
+        assert_eq!(json, "{\"jids\":[]}");
+        let back: WhatsAppAllowlist = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(allowlist, back);
+    }
+
+    #[test]
+    fn chat_round_trips_through_json_with_member_count() {
+        let chat = WhatsAppChat {
+            jid: "15550100@s.whatsapp.net".to_owned(),
+            display_name: Some("Ana".to_owned()),
+            is_group: false,
+            allowed: true,
+            buffered_messages: 3,
+            member_count: 2,
+        };
+        let json = serde_json::to_string(&chat).expect("serialize");
+        let back: WhatsAppChat = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(chat, back);
+    }
+
+    #[test]
+    fn import_report_round_trips_with_allowlist_empty() {
+        let report = WhatsAppImportReport {
+            chats_imported: 0,
+            chats_skipped: 494,
+            notes_created: 0,
+            media_skipped: 0,
+            allowlist_empty: true,
+        };
+        let json = serde_json::to_string(&report).expect("serialize");
+        let back: WhatsAppImportReport = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(report, back);
+    }
 }

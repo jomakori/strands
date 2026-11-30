@@ -693,8 +693,126 @@ async fn import_without_allowlist_writes_nothing() {
     let (status, report) = harness.import(&user).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(report.notes_created, 0, "default allowlist is empty");
-    assert_eq!(report.chats_skipped, 1);
+    assert!(
+        report.allowlist_empty,
+        "no chat has ever been picked, so the report says so plainly"
+    );
+    assert_eq!(
+        report.chats_skipped, 0,
+        "a truly empty allowlist reads as \"nothing picked yet\", not a skip headline"
+    );
     assert_eq!(note_count(&harness.pool, user.id).await, 0);
+}
+
+#[tokio::test]
+async fn allowlist_empty_flag_is_true_only_when_the_allowlist_is_truly_empty() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+
+    // Nothing has been picked yet: the report says so, and the skip count
+    // does not read like a fault.
+    session.push(vec![message(ALLOWED, "E1", "unpicked", 10)]);
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(report.allowlist_empty, "the allowlist has no entries yet");
+    assert_eq!(report.chats_skipped, 0);
+    assert_eq!(report.notes_created, 0);
+
+    // One chat picked, another seen but not picked: the allowlist is no
+    // longer empty, so the real skip count comes back.
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED]).await,
+        StatusCode::OK
+    );
+    session.push(vec![
+        message(ALLOWED, "E2", "picked", 11),
+        message(OTHER, "E3", "not picked", 12),
+    ]);
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !report.allowlist_empty,
+        "a chat has been picked, so this is a real skip, not an empty allowlist"
+    );
+    assert_eq!(report.chats_skipped, 1);
+    assert_eq!(report.notes_created, 1);
+}
+
+#[tokio::test]
+async fn status_lists_every_chat_with_member_count_even_when_the_allowlist_is_empty() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+
+    let group = Jid::parse("120363@g.us").expect("valid group jid");
+    session.chats.lock().expect("chats lock").extend([
+        ChatSummary {
+            jid: Jid::parse(ALLOWED).expect("valid jid"),
+            display_name: Some("Direct".to_owned()),
+            is_group: false,
+        },
+        ChatSummary {
+            jid: group.clone(),
+            display_name: Some("Group".to_owned()),
+            is_group: true,
+        },
+    ]);
+    session.push(vec![
+        BufferedMessage {
+            jid: group.clone(),
+            message_id: "G1".to_owned(),
+            sent_at: Utc
+                .with_ymd_and_hms(2026, 3, 1, 9, 0, 0)
+                .single()
+                .expect("valid timestamp"),
+            from_me: false,
+            sender: Some("Alice".to_owned()),
+            body: "hi".to_owned(),
+            media: None,
+        },
+        BufferedMessage {
+            jid: group.clone(),
+            message_id: "G2".to_owned(),
+            sent_at: Utc
+                .with_ymd_and_hms(2026, 3, 1, 9, 1, 0)
+                .single()
+                .expect("valid timestamp"),
+            from_me: false,
+            sender: Some("Bob".to_owned()),
+            body: "yo".to_owned(),
+            media: None,
+        },
+    ]);
+
+    // No allowlist has ever been set: the index must still return every chat
+    // the phone reports, each with its allowed flag and member_count.
+    let (status, body) = harness.status(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.chats.len(), 2, "every chat is listed, picked or not");
+
+    let direct = body
+        .chats
+        .iter()
+        .find(|chat| chat.jid == ALLOWED)
+        .expect("direct chat is listed");
+    assert!(!direct.allowed, "nothing is picked yet");
+    assert_eq!(direct.member_count, 2, "a direct chat is always two people");
+
+    let group_chat = body
+        .chats
+        .iter()
+        .find(|chat| chat.jid == group.to_string())
+        .expect("group chat is listed");
+    assert!(!group_chat.allowed, "nothing is picked yet");
+    assert_eq!(
+        group_chat.member_count, 2,
+        "member_count counts the distinct senders observed so far"
+    );
 }
 
 #[tokio::test]

@@ -180,15 +180,18 @@ async fn drain_into_notes(
 ) -> Result<WhatsAppImportReport, AppError> {
     let buffered = session.peek();
     let selection = select(buffered, allowlist);
+    let allowlist_empty = allowlist.is_empty();
     if selection.is_empty() {
         return Ok(WhatsAppImportReport {
             notes_created: 0,
             chats_imported: 0,
-            chats_skipped: selection.skipped_chats,
+            chats_skipped: bridge::report_skipped(&selection, allowlist_empty),
             media_skipped: 0,
+            allowlist_empty,
         });
     }
 
+    let chats_skipped = bridge::report_skipped(&selection, allowlist_empty);
     let stored = store::chats(&state.pool, user_id).await?;
     let category_id = current_category(&state.pool, user_id).await?;
     let batches: Vec<(StoredChat, Vec<BufferedMessage>)> = selection
@@ -217,8 +220,9 @@ async fn drain_into_notes(
     Ok(WhatsAppImportReport {
         notes_created: written.notes_created,
         chats_imported,
-        chats_skipped: selection.skipped_chats,
+        chats_skipped,
         media_skipped: written.media_skipped,
+        allowlist_empty,
     })
 }
 
@@ -251,6 +255,17 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
             .filter(|message| &message.jid == jid)
             .count()
     };
+    // Honest member count: 2 for a 1:1 chat, distinct observed senders for a
+    // group (never a fetched roster — the bridge does not have one).
+    let members = |jid: &Jid, is_group: bool| {
+        bridge::member_count(
+            is_group,
+            buffered
+                .iter()
+                .filter(|message| &message.jid == jid)
+                .filter_map(|message| message.sender.as_deref()),
+        )
+    };
     let chats: Vec<WhatsAppChat> = if live.is_empty() {
         stored
             .iter()
@@ -260,6 +275,7 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
                 is_group: chat.is_group,
                 allowed: row.allowlist.permits(&chat.jid),
                 buffered_messages: waiting(&chat.jid),
+                member_count: members(&chat.jid, chat.is_group),
             })
             .collect()
     } else {
@@ -270,6 +286,7 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
                 is_group: chat.is_group,
                 allowed: row.allowlist.permits(&chat.jid),
                 buffered_messages: waiting(&chat.jid),
+                member_count: members(&chat.jid, chat.is_group),
             })
             .collect()
     };

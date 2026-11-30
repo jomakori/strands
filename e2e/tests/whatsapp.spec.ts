@@ -35,6 +35,7 @@ const CHATS = [
     is_group: false,
     allowed: true,
     buffered_messages: 3,
+    member_count: 2,
   },
   {
     jid: "120363000000000001@g.us",
@@ -42,6 +43,7 @@ const CHATS = [
     is_group: true,
     allowed: false,
     buffered_messages: 0,
+    member_count: 2,
   },
 ];
 

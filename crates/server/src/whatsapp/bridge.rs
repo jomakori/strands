@@ -191,6 +191,32 @@ impl Selection {
     }
 }
 
+/// People in a chat, as the bridge can honestly report it: 2 for a 1:1 chat,
+/// the distinct senders observed for a group. The bridge never fetches a
+/// group's full roster, so a group with no traffic yet reports 0 — a known
+/// lower bound, not a definitive member list.
+pub fn member_count<'a>(is_group: bool, senders: impl IntoIterator<Item = &'a str>) -> usize {
+    if !is_group {
+        return 2;
+    }
+    senders.into_iter().collect::<HashSet<_>>().len()
+}
+
+/// What an import report's `chats_skipped` should say (ticket STRD-65).
+///
+/// A truly empty allowlist means nothing has been picked yet, not that every
+/// buffered chat was individually rejected: reporting the full skip count
+/// there reads like a fault ("494 chats skipped") when the honest answer is
+/// "the Choose step has not been used". Any non-empty allowlist reports the
+/// real skip count as before.
+pub fn report_skipped(selection: &Selection, allowlist_is_empty: bool) -> usize {
+    if allowlist_is_empty {
+        0
+    } else {
+        selection.skipped_chats
+    }
+}
+
 /// Split buffered messages into importable and skipped chats.
 ///
 /// Grouping by chat is what makes "a non-allowlisted chat imports zero"
@@ -523,6 +549,69 @@ mod tests {
         let selection = select([message("15550100@s.whatsapp.net", "A", "hi")], &allow);
         assert!(selection.is_empty());
         assert_eq!(selection.skipped_chats, 1);
+    }
+
+    #[test]
+    fn member_count_is_two_for_a_direct_chat_regardless_of_senders() {
+        assert_eq!(member_count(false, []), 2);
+        assert_eq!(member_count(false, ["a", "b", "c"]), 2);
+    }
+
+    #[test]
+    fn member_count_counts_distinct_observed_senders_for_a_group() {
+        assert_eq!(member_count(true, []), 0);
+        assert_eq!(member_count(true, ["alice", "bob", "alice"]), 2);
+    }
+
+    #[test]
+    fn report_skipped_hides_the_count_when_the_allowlist_is_truly_empty() {
+        let allow = AllowList::empty();
+        let selection = select(
+            [
+                message("15550100@s.whatsapp.net", "A", "one"),
+                message("15550199@s.whatsapp.net", "B", "two"),
+            ],
+            &allow,
+        );
+        assert_eq!(selection.skipped_chats, 2);
+        assert_eq!(report_skipped(&selection, true), 0);
+    }
+
+    #[test]
+    fn report_skipped_keeps_the_real_count_when_the_allowlist_is_not_empty() {
+        let allow = AllowList::parse(["15550100@s.whatsapp.net"]).expect("valid list");
+        let selection = select(
+            [
+                message("15550100@s.whatsapp.net", "A", "allowed"),
+                message("15550199@s.whatsapp.net", "B", "not allowed"),
+            ],
+            &allow,
+        );
+        assert_eq!(selection.skipped_chats, 1);
+        assert_eq!(report_skipped(&selection, false), 1);
+    }
+
+    #[test]
+    fn allowed_chat_imports_its_messages_while_a_disallowed_chat_does_not() {
+        let allow = AllowList::parse(["15550100@s.whatsapp.net"]).expect("valid list");
+        let selection = select(
+            [
+                message("15550100@s.whatsapp.net", "A", "visible"),
+                message("15550199@s.whatsapp.net", "B", "hidden"),
+            ],
+            &allow,
+        );
+        let allowed_jid = Jid::parse("15550100@s.whatsapp.net").expect("valid");
+        let disallowed_jid = Jid::parse("15550199@s.whatsapp.net").expect("valid");
+        assert!(selection.allowed.contains_key(&allowed_jid));
+        assert!(!selection.allowed.contains_key(&disallowed_jid));
+        assert_eq!(
+            selection.allowed[&allowed_jid]
+                .iter()
+                .map(|message| message.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["visible"]
+        );
     }
 
     #[test]
