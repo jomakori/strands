@@ -22,11 +22,13 @@ The full round trip:
 
 1. `GET /api/v1/connectors/google_photos/connect` mints a state row (single use,
    carrying the PKCE verifier) and answers `302` to Google's consent screen
-   (`crates/server/src/connectors/photos_connect.rs:277-305`).
-2. `GET /api/v1/connectors/google_photos/callback` claims the state, swaps the
-   code (with the verifier) at Google's token endpoint, seals the access token
-   under the account's key, and marks the connector row connected
-   (`crates/server/src/connectors/photos_connect.rs:307-384`).
+   (`crates/server/src/connectors/photos_connect.rs`, `connect`).
+2. `GET /auth/google/callback` — the login flow's callback — claims the state,
+   swaps the code (with the verifier) at Google's token endpoint, seals the
+   access token under the account's key, marks the connector row connected, and
+   answers `303` to `/settings`
+   (`crates/server/src/connectors/photos_connect.rs`, `finish_connect`; branched
+   from `crates/server/src/auth/routes.rs`, `callback`).
 3. `POST /api/v1/connectors/photos/sessions` opens a pick with that token;
    `GET /api/v1/connectors/photos/sessions/{session_id}` reports where the pick
    stands and imports the picked items as notes when they are ready
@@ -44,23 +46,23 @@ Register this exact string on the Google OAuth client — byte for byte, no
 trailing slash:
 
 ```
-https://strands.maklab.net/api/v1/connectors/google_photos/callback
+https://strands.maklab.net/auth/google/callback
 ```
 
-It is not a constant. The callback path is fixed in code —
-`{PUBLIC_BASE_URL}/api/v1/connectors/google_photos/callback`
-(`crates/server/src/connectors/photos_connect.rs:87-104`) — and
-`PUBLIC_BASE_URL` is the deploy's public origin, no trailing slash
-(`crates/server/src/config.rs:71-72`). Production's host is `strands`
-(`gke_GitOps` `apps/helm/values.yaml:264`) under the cluster domain `maklab.net`
-(`gke_GitOps` `apps/helm/templates/_helpers.tpl:22`), so the string above is what
-the production deploy sends.
+It is the **login** callback, not a connector-specific one: Google matches a
+redirect URI against the client's registered list, and a client can only carry
+URIs it was issued for, so both flows come back through the one path.
+`{PUBLIC_BASE_URL}/auth/google/callback` is derived in one place,
+`AuthConfig::redirect_uri` (`crates/server/src/config.rs`), and
+`PUBLIC_BASE_URL` is the deploy's public origin, no trailing slash.
+Production's host is `strands` (`gke_GitOps` `apps/helm/values.yaml:264`) under
+the cluster domain `maklab.net` (`gke_GitOps` `apps/helm/templates/_helpers.tpl:22`),
+so the string above is what the production deploy sends.
 
-`GOOGLE_OAUTH_REDIRECT_URI` overrides the derived value
-(`crates/server/src/connectors/photos_connect.rs:37-38`, `:90`). If it is set,
-it must be the same string: the consent redirect and the token exchange both use
-the single value the process holds, and Google rejects the exchange when the two
-differ (`crates/server/src/connectors/photos_connect.rs:110-140`).
+There is no override and no per-connector default: the consent URL and the token
+exchange both take `AuthConfig::redirect_uri` at the moment they run, so the two
+can never disagree and Google can never answer `redirect_uri_mismatch`. A
+`GOOGLE_OAUTH_REDIRECT_URI` in a deploy's environment is now ignored — delete it.
 
 Staging (`staging-strands.maklab.net`) derives the same path but runs with no
 Google client, since staging has no accounts.

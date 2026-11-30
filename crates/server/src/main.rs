@@ -192,7 +192,7 @@ async fn main() {
 
     // The Photos grant needs a Google client; without one the connect route
     // reports the missing configuration instead of redirecting nowhere.
-    let state = match PhotosOAuth::from_env(&state.auth.public_base_url) {
+    let state = match PhotosOAuth::from_env() {
         Some(oauth) => state.with_photos_oauth(Arc::new(oauth)),
         None => {
             eprintln!(
