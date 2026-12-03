@@ -219,9 +219,11 @@ test.describe("photos picker at 390px", () => {
       "data-status",
       "connected",
     );
-    // The generic import entry is gone from this connector's row: it is the
-    // control whose only answer is the 503 below.
-    await expect(row.locator('a[href$="/import"]')).toHaveCount(0);
+    // The generic wizard entry is gone; the one import link left is our album
+    // grid, which is what that URL serves now.
+    const albumsLink = row.locator('[data-testid="photos-albums-link"]');
+    await expect(albumsLink).toHaveAttribute("href", /\/connectors\/photos\/import$/);
+    await expect(row.locator('a[href$="/import"]')).toHaveCount(1);
 
     await row.locator('[data-testid="photos-start-pick"]').click();
 
