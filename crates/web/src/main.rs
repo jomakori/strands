@@ -22,6 +22,7 @@ mod session;
 mod settings;
 mod signin;
 mod state;
+mod whatsapp_pick;
 
 use dioxus::prelude::*;
 

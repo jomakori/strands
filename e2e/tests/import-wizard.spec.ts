@@ -319,7 +319,8 @@ test.describe("import wizard", () => {
   });
 
   // A3, three ways: zero chats means different things depending on the link, and
-  // each one has to say what is actually true instead of counting zeroes.
+  // each one has to say what is actually true instead of counting zeroes. The
+  // linked-empty case is the picker with no rows, so its footer counts picks.
   test("a linked phone with no chats says the history has not synced yet", async ({
     page,
   }, testInfo) => {
@@ -337,8 +338,8 @@ test.describe("import wizard", () => {
     await expect(body).not.toContainText("Could not load candidates");
 
     await expect(page.locator(card)).toHaveCount(0);
-    await expect(page.locator(summary)).toHaveText("Importing 0 of 0 strands");
-    await expect(page.locator(submit)).toBeDisabled();
+    await expect(page.locator(summary)).toHaveText("Import 0 conversations");
+    await expect(page.locator('[data-testid="wa-chat-import"]')).toBeDisabled();
     await expect(page.locator('[data-testid="import-open-settings"]')).toHaveCount(0);
 
     await page.screenshot({
