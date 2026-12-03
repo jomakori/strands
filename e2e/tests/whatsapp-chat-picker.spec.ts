@@ -127,7 +127,7 @@ function body_count(seen: string[]): number {
 
 async function openPicker(page: Page) {
   await page.goto("/connectors/whatsapp/import");
-  await expect(page.locator('[data-testid="whatsapp-chat-picker"]')).toBeVisible();
+  await expect(page.locator('[data-testid="whatsapp-import-pick"]')).toBeVisible();
   await awaitSplashGone(page);
 }
 
