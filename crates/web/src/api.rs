@@ -14,11 +14,12 @@ use gloo_net::http::{Request, RequestBuilder};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use strands_api_types::{
-    CategorySummary, ConnectorHistory, ConnectorImportRequest, ConnectorImportResult,
-    ConnectorPreview, ConnectorSummary, EditSummaryRequest, GenerateSummaryRequest,
-    JudgeLinksResponse, LinkSummary, NewTag, NewThread, PhotoPickResult, PhotoSession, Profile,
-    SearchResult, SummaryHistory, SummaryVersion, TagDetail, TagSummary, ThreadDetail,
-    ThreadSummary, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppImportReport, WhatsAppStatus,
+    CategorySummary, CollectionItem, CollectionSummary, ConnectorHistory, ConnectorImportRequest,
+    ConnectorImportResult, ConnectorPreview, ConnectorSummary, CreateCollection,
+    EditSummaryRequest, GenerateSummaryRequest, JudgeLinksResponse, LinkSummary, NewTag, NewThread,
+    PhotoPickResult, PhotoSession, Profile, SearchResult, SummaryHistory, SummaryVersion,
+    TagDetail, TagSummary, ThreadDetail, ThreadSummary, WhatsAppAddChat, WhatsAppAllowlist,
+    WhatsAppImportReport, WhatsAppStatus,
 };
 use uuid::Uuid;
 
@@ -397,4 +398,29 @@ async fn decode_reason<T: DeserializeOwned>(
 #[derive(serde::Deserialize)]
 struct ErrorBody {
     error: String,
+}
+
+/// `GET /api/v1/collections` — the caller's albums, newest first.
+pub async fn list_collections() -> Result<Vec<CollectionSummary>, ApiError> {
+    get_json("/api/v1/collections").await
+}
+
+/// `POST /api/v1/collections` — create an empty album. A blank name is a 400
+/// the server words itself, so the form shows that sentence verbatim.
+pub async fn create_collection(name: &str) -> Result<CollectionSummary, ApiError> {
+    let body = CreateCollection {
+        name: name.to_owned(),
+    };
+    post_json_reason("/api/v1/collections", &body).await
+}
+
+/// `GET /api/v1/collections/{id}/items` — one album's photos, newest first.
+pub async fn collection_items(id: Uuid) -> Result<Vec<CollectionItem>, ApiError> {
+    get_json(&format!("/api/v1/collections/{id}/items")).await
+}
+
+/// `POST /api/v1/collections/{id}/pick` — open a pick bound to this album, so
+/// everything chosen in Google's window is filed into it on completion.
+pub async fn collection_pick(id: Uuid) -> Result<PhotoSession, ApiError> {
+    post_no_body(&format!("/api/v1/collections/{id}/pick")).await
 }
