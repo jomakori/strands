@@ -187,7 +187,9 @@ test.describe("whatsapp conversation picker", () => {
     await expect(row).toHaveAttribute("aria-checked", "true");
     await page.keyboard.press(" ");
     await expect(row).toHaveAttribute("aria-checked", "false");
-    await expect(page.locator('[data-testid="wa-chat-import"]')).toBeDisabled();
+    // Narrowing the list does not drop a pick that is now off screen: the direct chat stays
+    // ticked, so the footer keeps counting it.
+    await expect(page.locator('[data-testid="wa-chat-import"]')).toHaveText("Import 1 conversation");
   });
 
   test("adding a chat by number takes the server's payload and ticks the new row", async ({ page }) => {

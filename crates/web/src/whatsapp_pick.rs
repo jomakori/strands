@@ -344,10 +344,7 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
                                     add_number.set(String::new());
                                 }
                                 Err(error) => {
-                                    add_error.set(Some(format!(
-                                        "Could not add that chat ({}).",
-                                        state::describe(&error)
-                                    )));
+                                    add_error.set(Some(state::describe(&error)));
                                 }
                             }
                             add_busy.set(false);
@@ -392,14 +389,14 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
             }
 
             footer { class: "import-footer whatsapp-picker-footer",
-                p { class: "import-summary", id: "import-summary", "aria-live": "polite", "Import {ticked} conversations" }
+                p { class: "import-summary", id: "import-summary", "aria-live": "polite", "Import {ticked} {plural(ticked)}" }
                 button {
                     class: "button button-primary",
                     r#type: "button",
                     "data-testid": "wa-chat-import",
                     disabled: ticked == 0 || importing(),
                     onclick: move |_| do_import(()),
-                    if importing() { "Importing…" } else { "Import {ticked} conversations" }
+                    if importing() { "Importing…" } else { "Import {ticked} {plural(ticked)}" }
                 }
             }
         }
@@ -409,6 +406,15 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
 /// The chat's display name, falling back to the JID's number the way the
 /// server does for a chat with none on file (`default_display_name` in
 /// `crates/server/src/whatsapp/mod.rs`).
+/// `conversation`/`conversations`, so the footer never says "Import 1 conversations".
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        "conversation"
+    } else {
+        "conversations"
+    }
+}
+
 fn display_name(chat: &WhatsAppChat) -> String {
     chat.display_name
         .clone()
