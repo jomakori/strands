@@ -226,21 +226,18 @@ test.describe("whatsapp conversation picker", () => {
     );
   });
 
-  test("zero chats keeps the way forward and never the dead end", async ({ page }) => {
+  test("zero chats says the history is missing and still offers both ways forward", async ({ page }) => {
     await stubApi(page, { rows: () => [] });
     await openPicker(page);
 
     await expect(page.locator('[data-testid="wa-chat-count"]')).toHaveText("0 conversations");
-    await expect(page.locator(".empty-notice")).toContainText(
-      "Your phone has not pushed any chats yet",
-    );
+    await expect(
+      page.locator('[data-testid="import-zero-chats"][data-whatsapp-gate="linked-empty"]'),
+    ).toContainText("WhatsApp history has not synced yet.");
     // Both ways out stay on screen: add a chat by number, or ask the phone again.
     await expect(page.locator('[data-testid="wa-chat-add-input"]')).toBeVisible();
     await expect(page.locator('[data-testid="wa-chat-sync"]')).toBeVisible();
     await expect(page.locator('[data-testid="wa-chat-import"]')).toBeDisabled();
-    // The old state offered a disabled Import button and said the history was missing.
-    await expect(page.locator('[data-testid="import-zero-chats"]')).toHaveCount(0);
-    await expect(page.getByText("WhatsApp history has not synced yet.")).toHaveCount(0);
   });
 
   test("captures the picker at desktop and phone widths", async ({ page }, testInfo) => {

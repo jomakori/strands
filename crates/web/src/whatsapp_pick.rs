@@ -96,7 +96,7 @@ fn LinkGate(gate: &'static str, title: String, hint: String) -> Element {
     rsx! {
         div {
             class: "import-zero-chats",
-            "data-testid": "whatsapp-link-gate",
+            "data-testid": "import-zero-chats",
             "data-whatsapp-gate": gate,
             EmptyNotice { title, hint }
             footer { class: "import-footer",
@@ -196,9 +196,14 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
             p { class: "whatsapp-picker-count", "data-testid": "wa-chat-count", "{chats.len()} conversations" }
 
             if chats.is_empty() {
-                EmptyNotice {
-                    title: "Your phone has not pushed any chats yet".to_owned(),
-                    hint: "Connect the phone in Settings, or add a chat below by number — chats also appear here on their own once the sync arrives.".to_owned(),
+                div {
+                    class: "wa-empty",
+                    "data-testid": "import-zero-chats",
+                    "data-whatsapp-gate": "linked-empty",
+                    EmptyNotice {
+                        title: "WhatsApp history has not synced yet.".to_owned(),
+                        hint: "Chats appear here as the sync arrives — or add one by number below.".to_owned(),
+                    }
                 }
             } else {
                 input {

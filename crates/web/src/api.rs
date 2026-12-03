@@ -269,13 +269,13 @@ pub async fn whatsapp_add_chat(
         number,
         display_name,
     };
-    post_json("/api/v1/whatsapp/chats", &body).await
+    post_json_reason("/api/v1/whatsapp/chats", &body).await
 }
 
 /// `PUT /api/v1/whatsapp/allowlist` — replace the whole list with `jids`:
 /// anything absent stops being imported, and an unknown jid answers 400.
 pub async fn whatsapp_set_allowlist(jids: Vec<String>) -> Result<WhatsAppStatus, ApiError> {
-    put_json("/api/v1/whatsapp/allowlist", &WhatsAppAllowlist { jids }).await
+    put_json_reason("/api/v1/whatsapp/allowlist", &WhatsAppAllowlist { jids }).await
 }
 
 /// `POST /api/v1/whatsapp/import` — import the allowlisted backlog as it
@@ -330,10 +330,20 @@ async fn post_json<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> Re
     decode(Request::post(path).json(body)?.send().await?).await
 }
 
-/// Shared PUT-and-decode: same body handling as [`post_json`], for the one
-/// route that replaces a list instead of adding to it.
-async fn put_json<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> Result<T, ApiError> {
-    decode(Request::put(path).json(body)?.send().await?).await
+/// POST-and-decode that keeps the server's rejection sentence.
+async fn post_json_reason<T: DeserializeOwned>(
+    path: &str,
+    body: &impl Serialize,
+) -> Result<T, ApiError> {
+    decode_reason(Request::post(path).json(body)?.send().await?).await
+}
+
+/// PUT-and-decode that keeps the server's rejection sentence.
+async fn put_json_reason<T: DeserializeOwned>(
+    path: &str,
+    body: &impl Serialize,
+) -> Result<T, ApiError> {
+    decode_reason(Request::put(path).json(body)?.send().await?).await
 }
 
 /// Shared POST-and-decode for the routes that take no body (pair, sync,
@@ -359,6 +369,17 @@ fn status_error(status: u16) -> ApiError {
 }
 
 async fn decode<T: DeserializeOwned>(response: gloo_net::http::Response) -> Result<T, ApiError> {
+    if !response.ok() {
+        return Err(status_error(response.status()));
+    }
+    Ok(response.json().await?)
+}
+
+/// Same decode for the two forms that show a rejection beside their own field:
+/// the server's sentence beats a bare status number there.
+async fn decode_reason<T: DeserializeOwned>(
+    response: gloo_net::http::Response,
+) -> Result<T, ApiError> {
     if response.ok() {
         return Ok(response.json().await?);
     }
@@ -366,8 +387,6 @@ async fn decode<T: DeserializeOwned>(response: gloo_net::http::Response) -> Resu
     if status == 401 {
         return Err(status_error(status));
     }
-    // A rejection body is the server's own sentence (`{"error": …}`), which a
-    // form shows as-is; a body it cannot read stays a bare status.
     match response.json::<ErrorBody>().await {
         Ok(ErrorBody { error }) => Err(ApiError::Rejected(error)),
         Err(_) => Err(status_error(status)),
