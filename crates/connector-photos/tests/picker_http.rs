@@ -152,9 +152,17 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// What create answers with: the one response that carries `pickerUri`.
 fn session_body(media_items_set: bool) -> String {
     format!(
         r#"{{"id":"s-1","pickerUri":"https://photos.example/pick/s-1","expireTime":"2030-01-01T00:00:00Z","mediaItemsSet":{media_items_set}}}"#
+    )
+}
+
+/// What every later read answers with: Google leaves `pickerUri` out.
+fn session_status_body(media_items_set: bool) -> String {
+    format!(
+        r#"{{"id":"s-1","expireTime":"2030-01-01T00:00:00Z","mediaItemsSet":{media_items_set}}}"#
     )
 }
 
@@ -179,8 +187,8 @@ async fn a_pick_round_trip_reads_the_items_and_their_bytes() {
     fake.reply(
         "GET /v1/sessions/s-1",
         vec![
-            Reply::json(session_body(false)),
-            Reply::json(session_body(true)),
+            Reply::json(session_status_body(false)),
+            Reply::json(session_status_body(true)),
         ],
     );
     fake.reply(
