@@ -8,6 +8,7 @@
 
 mod account;
 mod category;
+mod collections;
 mod connector;
 mod connector_items;
 mod gmaps;
@@ -28,6 +29,7 @@ pub use account::{
     ExportSummary, ExportTag, ExportThread,
 };
 pub use category::CategorySummary;
+pub use collections::{CollectionItem, CollectionSummary, CreateCollection, RenameCollection};
 pub use connector::{ConnectorStatus, ConnectorSummary};
 pub use connector_items::{
     ConnectorHistory, ConnectorHistoryRun, ConnectorImportItemResult, ConnectorImportOutcome,

@@ -28,6 +28,11 @@ pub struct PhotoSession {
     pub picker_uri: String,
     /// When the session itself lapses.
     pub expires_at: DateTime<Utc>,
+    /// The collection this pick is bound to, when it was opened through
+    /// `POST /api/v1/collections/{id}/pick`; `None` for the unbound photos
+    /// connector path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<Uuid>,
 }
 
 /// Where a pick stands when the client polls.
@@ -97,6 +102,7 @@ mod tests {
                 session_id: "session-2".to_owned(),
                 picker_uri: "https://photos.example/pick/2".to_owned(),
                 expires_at: Utc::now(),
+                collection_id: None,
             }),
             notes_created: 0,
             notes_skipped: 0,

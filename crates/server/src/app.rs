@@ -17,6 +17,7 @@ use crate::account::routes as account_routes;
 use crate::api;
 use crate::auth::IdentityProvider;
 use crate::auth::routes::routes as auth_routes;
+use crate::collections::routes as collections_routes;
 use crate::config::AuthConfig;
 use crate::connectors::PhotosOAuth;
 use crate::connectors::routes as connector_routes;
@@ -204,6 +205,7 @@ pub fn router(state: AppState) -> Router {
         .merge(account_routes())
         .merge(auth_routes())
         .merge(api::routes())
+        .merge(collections_routes())
         .merge(connector_routes())
         .merge(gmaps_routes())
         .merge(ingest_routes())

@@ -16,6 +16,12 @@
 //!   anything, so notes dedupe on `(user_id, dedupe_key)` where the key is the
 //!   picker's media item id. Each item is written in its own transaction, so a
 //!   rotation mid-import keeps whatever already landed and the retry skips it.
+//!
+//! A session can also be opened bound to a collection (`begin_pick` with
+//! `Some(collection_id)`, from `POST /api/v1/collections/{id}/pick`); every
+//! note the poll writes for that session is also filed into the collection.
+//! The plain connector path (`POST /api/v1/connectors/photos/sessions`) is
+//! `begin_pick` with `None` and behaves exactly as before.
 
 use std::sync::Arc;
 
@@ -79,6 +85,9 @@ struct SessionRow {
     notes_created: i32,
     notes_skipped: i32,
     created_at: DateTime<Utc>,
+    /// The collection this pick was opened for, or `None` for the plain
+    /// connector path.
+    collection_id: Option<Uuid>,
 }
 
 /// `POST /api/v1/connectors/photos/sessions` — open a pick.
@@ -89,8 +98,20 @@ pub async fn create_session(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<PhotoSession>, AppError> {
-    let token = access_token(&state, user.id).await?;
-    Ok(Json(start_session(&state, user.id, &token).await?))
+    Ok(Json(begin_pick(&state, user.id, None).await?))
+}
+
+/// Start (or resume) a pick, optionally bound to a collection: the plain
+/// connector path calls this with `None`; `POST /api/v1/collections/{id}/pick`
+/// calls it with `Some` so the poll files every note it writes into that
+/// collection.
+pub(crate) async fn begin_pick(
+    state: &AppState,
+    user_id: Uuid,
+    collection_id: Option<Uuid>,
+) -> Result<PhotoSession, AppError> {
+    let token = access_token(state, user_id).await?;
+    start_session(state, user_id, &token, collection_id).await
 }
 
 /// `GET /api/v1/connectors/photos/sessions/{session_id}` — where the pick
@@ -105,7 +126,8 @@ pub async fn poll_session(
     Path(session_id): Path<String>,
 ) -> Result<Json<PhotoPickResult>, AppError> {
     let row: SessionRow = sqlx::query_as(
-        "SELECT session_id, expires_at, state, notes_created, notes_skipped, created_at \
+        "SELECT session_id, expires_at, state, notes_created, notes_skipped, created_at, \
+                collection_id \
            FROM photo_picker_sessions \
           WHERE session_id = $1 AND user_id = $2",
     )
@@ -134,7 +156,8 @@ pub async fn poll_session(
         // Already rotated once. Answering with *the same* successor keeps a
         // client that polls an expired session from minting a session per poll.
         "expired" => {
-            let replacement = successor_or_new(&state, user.id, row.created_at).await?;
+            let replacement =
+                successor_or_new(&state, user.id, row.created_at, row.collection_id).await?;
             return Ok(Json(PhotoPickResult {
                 state: PhotoPickState::Expired,
                 session: Some(replacement),
@@ -160,6 +183,7 @@ pub async fn poll_session(
                 row.created_at,
                 created,
                 skipped,
+                row.collection_id,
             )
             .await?,
         ));
@@ -188,6 +212,7 @@ pub async fn poll_session(
                     row.created_at,
                     created,
                     skipped,
+                    row.collection_id,
                 )
                 .await?,
             ));
@@ -206,6 +231,7 @@ pub async fn poll_session(
                     row.created_at,
                     created,
                     skipped,
+                    row.collection_id,
                 )
                 .await?,
             ));
@@ -225,7 +251,7 @@ pub async fn poll_session(
         }));
     }
 
-    match import_items(&state, user.id, &items).await? {
+    match import_items(&state, user.id, &items, row.collection_id).await? {
         Import::Written {
             created,
             skipped,
@@ -260,6 +286,7 @@ pub async fn poll_session(
                 row.created_at,
                 created,
                 skipped,
+                row.collection_id,
             )
             .await?,
         )),
@@ -290,6 +317,7 @@ async fn import_items(
     state: &AppState,
     user_id: Uuid,
     items: &[PickedItem],
+    collection_id: Option<Uuid>,
 ) -> Result<Import, AppError> {
     let category_id: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM categories WHERE user_id = $1 ORDER BY position, name LIMIT 1",
@@ -343,7 +371,17 @@ async fn import_items(
         }
         let note = Note::new(note_body(item), Source::GooglePhotos)?;
         let title = note.title();
-        match write_item(&mut tx, user_id, tag_id, item, &note, &thumbnail).await? {
+        match write_item(
+            &mut tx,
+            user_id,
+            tag_id,
+            item,
+            &note,
+            &thumbnail,
+            collection_id,
+        )
+        .await?
+        {
             Some(note_id) => {
                 created += 1;
                 picked.push(PickedPhoto {
@@ -394,6 +432,7 @@ async fn write_item(
     item: &PickedItem,
     note: &Note,
     thumbnail: &Thumbnail,
+    collection_id: Option<Uuid>,
 ) -> Result<Option<Uuid>, AppError> {
     // A pick can predate its download, so the note is anchored to when the photo
     // was taken; without a capture time the import moment is the honest one.
@@ -465,6 +504,22 @@ async fn write_item(
     .execute(&mut **conn)
     .await?;
 
+    // Collections are opt in per pick (`begin_pick`'s `collection_id`): a plain
+    // connector pick never touches `collection_items` at all.
+    if let Some(collection_id) = collection_id {
+        sqlx::query(
+            "INSERT INTO collection_items (collection_id, user_id, note_id, is_screenshot) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (collection_id, note_id) DO NOTHING",
+        )
+        .bind(collection_id)
+        .bind(user_id)
+        .bind(note_id)
+        .bind(classify(&item.mime_type, None, None, None))
+        .execute(&mut **conn)
+        .await?;
+    }
+
     // Same transaction as the note/thread/thumbnail above (T33b): a crash
     // here rolls the whole pick item back, never leaving a strand with no
     // ledger row or the reverse.
@@ -479,6 +534,38 @@ async fn write_item(
     .await?;
 
     Ok(Some(note_id))
+}
+
+/// Pure screenshot heuristic for a picked item.
+///
+/// `true` for an image whose filename reads as a screenshot (`Screenshot`,
+/// `Screenshot_`, or `screen-shot`, case-insensitively), or for a PNG with no
+/// camera make/model at all — which is what a device's own screen capture
+/// looks like once any EXIF has been stripped. Videos, and photos a camera
+/// actually reported taking, are never screenshots.
+///
+/// The Picker API gives the server neither a filename nor camera EXIF today,
+/// so every call site passes `None`/`None`/`None`; the parameters stay on the
+/// signature so the rule is fully testable on its own.
+pub(crate) fn classify(
+    mime: &str,
+    filename: Option<&str>,
+    camera_make: Option<&str>,
+    camera_model: Option<&str>,
+) -> bool {
+    if !mime.starts_with("image/") {
+        return false;
+    }
+
+    let named_like_a_screenshot = filename.is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.starts_with("screenshot") || lower.starts_with("screen-shot")
+    });
+    if named_like_a_screenshot {
+        return true;
+    }
+
+    camera_make.is_none() && camera_model.is_none() && mime == "image/png"
 }
 
 /// `GET /api/v1/notes/{note_id}/thumbnail` — the stored preview bytes.
@@ -543,6 +630,7 @@ async fn expire_and_replace(
     created_at: DateTime<Utc>,
     created: usize,
     skipped: usize,
+    collection_id: Option<Uuid>,
 ) -> Result<PhotoPickResult, AppError> {
     mark(
         &state.pool,
@@ -553,7 +641,7 @@ async fn expire_and_replace(
         skipped,
     )
     .await?;
-    let replacement = successor_or_new(state, user_id, created_at).await?;
+    let replacement = successor_or_new(state, user_id, created_at, collection_id).await?;
     Ok(PhotoPickResult {
         state: PhotoPickState::Expired,
         session: Some(replacement),
@@ -568,24 +656,30 @@ async fn expire_and_replace(
     })
 }
 
-/// The newest still-usable session opened after `after`, or a brand new one.
+/// The newest still-usable session opened after `after` for the same
+/// collection binding, or a brand new one.
 ///
 /// Reusing the successor is what makes an expired session's poll idempotent: a
 /// client that retries gets the same replacement instead of another session.
+/// Matching on `collection_id` keeps a collection-bound pick from ever being
+/// handed an unrelated unbound session (or vice versa) as its rotation.
 async fn successor_or_new(
     state: &AppState,
     user_id: Uuid,
     after: DateTime<Utc>,
+    collection_id: Option<Uuid>,
 ) -> Result<PhotoSession, AppError> {
     let successor: Option<(String, String, DateTime<Utc>)> = sqlx::query_as(
         "SELECT session_id, picker_uri, expires_at \
            FROM photo_picker_sessions \
           WHERE user_id = $1 AND state = 'pending' AND created_at > $2 \
+            AND collection_id IS NOT DISTINCT FROM $3 \
           ORDER BY created_at DESC \
           LIMIT 1",
     )
     .bind(user_id)
     .bind(after)
+    .bind(collection_id)
     .fetch_optional(&state.pool)
     .await?;
 
@@ -594,11 +688,12 @@ async fn successor_or_new(
             session_id,
             picker_uri,
             expires_at,
+            collection_id,
         });
     }
 
     let token = access_token(state, user_id).await?;
-    start_session(state, user_id, &token).await
+    start_session(state, user_id, &token, collection_id).await
 }
 
 /// Ask Google for a session and remember it.
@@ -606,6 +701,7 @@ async fn start_session(
     state: &AppState,
     user_id: Uuid,
     token: &str,
+    collection_id: Option<Uuid>,
 ) -> Result<PhotoSession, AppError> {
     let PickerSession {
         id,
@@ -618,8 +714,9 @@ async fn start_session(
         .map_err(|error| picker_error(error, "starting a picker session"))?;
 
     sqlx::query(
-        "INSERT INTO photo_picker_sessions (id, user_id, session_id, picker_uri, expires_at) \
-         VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO photo_picker_sessions \
+            (id, user_id, session_id, picker_uri, expires_at, collection_id) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT (user_id, session_id) DO NOTHING",
     )
     .bind(Uuid::new_v4())
@@ -627,6 +724,7 @@ async fn start_session(
     .bind(&id)
     .bind(&picker_uri)
     .bind(expires_at)
+    .bind(collection_id)
     .execute(&state.pool)
     .await?;
 
@@ -634,6 +732,7 @@ async fn start_session(
         session_id: id,
         picker_uri,
         expires_at,
+        collection_id,
     })
 }
 
@@ -676,3 +775,106 @@ fn to_i32(value: i64) -> i32 {
 
 /// Picker state kept next to the pool by [`AppState`].
 pub type PickerHandle = Arc<dyn PickerApi>;
+
+#[cfg(test)]
+mod classify_tests {
+    use super::classify;
+
+    /// One row: (label, mime, filename, camera_make, camera_model, expected).
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        bool,
+    );
+
+    /// Table-driven: each row is (label, mime, filename, camera_make,
+    /// camera_model, expected).
+    #[test]
+    fn screenshot_classification_cases() {
+        let cases: &[Case] = &[
+            (
+                "Screenshot-prefixed png, no camera",
+                "image/png",
+                Some("Screenshot_2024-06-02.png"),
+                None,
+                None,
+                true,
+            ),
+            (
+                "Screenshot-prefixed jpeg with camera still counts by name",
+                "image/jpeg",
+                Some("Screenshot 2024-06-02 at 10.00.00.jpeg"),
+                Some("Apple"),
+                Some("iPhone 15"),
+                true,
+            ),
+            (
+                "screen-shot variant, lowercase",
+                "image/jpeg",
+                Some("screen-shot-01.jpg"),
+                None,
+                None,
+                true,
+            ),
+            (
+                "cameraless png with an ordinary name is still a screenshot",
+                "image/png",
+                Some("IMG_0042.png"),
+                None,
+                None,
+                true,
+            ),
+            (
+                "cameraless jpeg is not a screenshot",
+                "image/jpeg",
+                Some("IMG_0042.jpg"),
+                None,
+                None,
+                false,
+            ),
+            (
+                "png with full camera metadata is a real photo",
+                "image/png",
+                Some("IMG_0042.png"),
+                Some("Apple"),
+                Some("iPhone 15"),
+                false,
+            ),
+            (
+                "png with only make set is still a real photo",
+                "image/png",
+                None,
+                Some("Apple"),
+                None,
+                false,
+            ),
+            (
+                "video is never a screenshot, whatever its name",
+                "video/mp4",
+                Some("Screenshot_2024.mp4"),
+                None,
+                None,
+                false,
+            ),
+            (
+                "no filename at all, cameraless png, still a screenshot",
+                "image/png",
+                None,
+                None,
+                None,
+                true,
+            ),
+        ];
+
+        for (label, mime, filename, camera_make, camera_model, expected) in cases {
+            assert_eq!(
+                classify(mime, *filename, *camera_make, *camera_model),
+                *expected,
+                "case failed: {label}"
+            );
+        }
+    }
+}
