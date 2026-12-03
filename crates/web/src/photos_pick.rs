@@ -28,7 +28,7 @@ use crate::routes::Route;
 /// How often an open pick is polled. Faster than the WhatsApp row's two
 /// seconds: the user is actively waiting on this one, and the server answers
 /// `pending` with no upstream call of its own until the pick is done.
-const PHOTOS_POLL: u32 = 1_500;
+pub(crate) const PHOTOS_POLL: u32 = 1_500;
 
 /// The Photos connector's registry id (`connector-photos`'s manifest). The
 /// Settings row and the connector screen both key the panel off this, because
@@ -42,7 +42,7 @@ pub const PHOTOS_CONNECTOR_ID: &str = "photos";
 /// again write nothing and skip by media item id — so the counts are named
 /// rather than assumed: "nothing new" is a different sentence from "nothing
 /// picked".
-fn receipt_line(result: &PhotoPickResult) -> String {
+pub(crate) fn receipt_line(result: &PhotoPickResult) -> String {
     match (result.notes_created, result.notes_skipped) {
         (0, 0) => "Nothing was written: the pick came back empty.".to_owned(),
         (created, 0) => format!("Imported {created} photos."),
@@ -223,7 +223,7 @@ fn tag_name(result: &PhotoPickResult, tag_id: Uuid) -> String {
 
 /// The `data-pick-state` key for a finished pick, so a test reads the state the
 /// server reported rather than parsing prose.
-fn pick_state_key(state: PhotoPickState) -> &'static str {
+pub(crate) fn pick_state_key(state: PhotoPickState) -> &'static str {
     match state {
         PhotoPickState::Pending => "pending",
         PhotoPickState::Imported => "imported",
