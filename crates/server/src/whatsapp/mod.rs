@@ -184,7 +184,9 @@ async fn add_chat(
     let mut allowlist = row.allowlist;
     allowlist.insert(jid.clone());
     store::save_allowlist(&state.pool, row.id, &allowlist).await?;
-    let display_name = body.display_name.unwrap_or_else(|| default_display_name(&jid));
+    let display_name = body
+        .display_name
+        .unwrap_or_else(|| default_display_name(&jid));
     store::upsert_chat(
         &state.pool,
         user.id,
@@ -225,7 +227,11 @@ fn parse_number(number: &str) -> Result<Jid, AppError> {
 
 /// The digits a parsed JID carries, used as the chat's name when none was given.
 fn default_display_name(jid: &Jid) -> String {
-    jid.as_str().split('@').next().unwrap_or_default().to_owned()
+    jid.as_str()
+        .split('@')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Select, write, then consume: a failed write leaves the buffer intact.
