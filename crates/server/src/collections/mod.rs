@@ -13,7 +13,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use serde::Deserialize;
-use strands_api_types::{CollectionItem, CollectionSummary, CreateCollection, PhotoSession, RenameCollection};
+use strands_api_types::{
+    CollectionItem, CollectionSummary, CreateCollection, PhotoSession, RenameCollection,
+};
 use uuid::Uuid;
 
 use crate::app::AppState;
@@ -54,8 +56,7 @@ pub async fn create_collection(
     user: CurrentUser,
     body: Result<Json<CreateCollection>, JsonRejection>,
 ) -> Result<Json<CollectionSummary>, AppError> {
-    let Json(request) =
-        body.map_err(|_| AppError::BadRequest("invalid collection body".into()))?;
+    let Json(request) = body.map_err(|_| AppError::BadRequest("invalid collection body".into()))?;
     let name = request.name.trim();
     if name.is_empty() {
         return Err(AppError::BadRequest(
@@ -76,8 +77,7 @@ pub async fn rename_collection(
 ) -> Result<Json<CollectionSummary>, AppError> {
     let Path(collection_id) =
         path.map_err(|_| AppError::BadRequest("invalid collection id".into()))?;
-    let Json(request) =
-        body.map_err(|_| AppError::BadRequest("invalid collection body".into()))?;
+    let Json(request) = body.map_err(|_| AppError::BadRequest("invalid collection body".into()))?;
     let name = request.name.trim();
     if name.is_empty() {
         return Err(AppError::BadRequest(

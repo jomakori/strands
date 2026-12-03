@@ -22,6 +22,7 @@ CREATE INDEX collections_user_id_created_at_idx
 -- say nothing about the note itself, which can sit in several collections.
 CREATE TABLE collection_items (
     collection_id UUID NOT NULL REFERENCES collections (id) ON DELETE CASCADE,
+    user_id       UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     note_id       UUID NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
     added_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     starred       BOOLEAN NOT NULL DEFAULT FALSE,
@@ -30,6 +31,7 @@ CREATE TABLE collection_items (
 );
 
 CREATE INDEX collection_items_note_id_idx ON collection_items (note_id);
+CREATE INDEX collection_items_user_id_idx ON collection_items (user_id);
 
 -- Which collection a pick was opened for, so the poll that imports the items
 -- knows where to file them; NULL keeps the existing unbound picker path

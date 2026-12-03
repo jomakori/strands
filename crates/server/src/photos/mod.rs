@@ -371,7 +371,17 @@ async fn import_items(
         }
         let note = Note::new(note_body(item), Source::GooglePhotos)?;
         let title = note.title();
-        match write_item(&mut tx, user_id, tag_id, item, &note, &thumbnail, collection_id).await? {
+        match write_item(
+            &mut tx,
+            user_id,
+            tag_id,
+            item,
+            &note,
+            &thumbnail,
+            collection_id,
+        )
+        .await?
+        {
             Some(note_id) => {
                 created += 1;
                 picked.push(PickedPhoto {
@@ -498,11 +508,12 @@ async fn write_item(
     // connector pick never touches `collection_items` at all.
     if let Some(collection_id) = collection_id {
         sqlx::query(
-            "INSERT INTO collection_items (collection_id, note_id, is_screenshot) \
-             VALUES ($1, $2, $3) \
+            "INSERT INTO collection_items (collection_id, user_id, note_id, is_screenshot) \
+             VALUES ($1, $2, $3, $4) \
              ON CONFLICT (collection_id, note_id) DO NOTHING",
         )
         .bind(collection_id)
+        .bind(user_id)
         .bind(note_id)
         .bind(classify(&item.mime_type, None, None, None))
         .execute(&mut **conn)
@@ -770,7 +781,14 @@ mod classify_tests {
     use super::classify;
 
     /// One row: (label, mime, filename, camera_make, camera_model, expected).
-    type Case<'a> = (&'a str, &'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>, bool);
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        bool,
+    );
 
     /// Table-driven: each row is (label, mime, filename, camera_make,
     /// camera_model, expected).

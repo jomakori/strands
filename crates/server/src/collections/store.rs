@@ -138,7 +138,11 @@ pub async fn rename(
 
 /// Drop the album, if and only if it is the caller's. The members' notes stay
 /// alive — `collection_items` cascades off `collections`, never off `notes`.
-pub async fn delete(pool: &PgPool, user_id: Uuid, collection_id: Uuid) -> Result<bool, sqlx::Error> {
+pub async fn delete(
+    pool: &PgPool,
+    user_id: Uuid,
+    collection_id: Uuid,
+) -> Result<bool, sqlx::Error> {
     let deleted = sqlx::query("DELETE FROM collections WHERE id = $1 AND user_id = $2")
         .bind(collection_id)
         .bind(user_id)
@@ -150,7 +154,11 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, collection_id: Uuid) -> Result
 }
 
 /// Whether `collection_id` exists and belongs to `user_id`.
-pub async fn owned_by(pool: &PgPool, user_id: Uuid, collection_id: Uuid) -> Result<bool, sqlx::Error> {
+pub async fn owned_by(
+    pool: &PgPool,
+    user_id: Uuid,
+    collection_id: Uuid,
+) -> Result<bool, sqlx::Error> {
     let owned: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM collections WHERE id = $1 AND user_id = $2")
             .bind(collection_id)
@@ -178,27 +186,30 @@ pub async fn list_items(
         ItemFilter::All => {
             sqlx::query_as(
                 "SELECT note_id, starred, is_screenshot, added_at FROM collection_items \
-                 WHERE collection_id = $1 ORDER BY added_at DESC",
+                 WHERE collection_id = $1 AND user_id = $2 ORDER BY added_at DESC",
             )
             .bind(collection_id)
+            .bind(user_id)
             .fetch_all(pool)
             .await?
         }
         ItemFilter::Screenshots => {
             sqlx::query_as(
                 "SELECT note_id, starred, is_screenshot, added_at FROM collection_items \
-                 WHERE collection_id = $1 AND is_screenshot ORDER BY added_at DESC",
+                 WHERE collection_id = $1 AND user_id = $2 AND is_screenshot ORDER BY added_at DESC",
             )
             .bind(collection_id)
+            .bind(user_id)
             .fetch_all(pool)
             .await?
         }
         ItemFilter::Starred => {
             sqlx::query_as(
                 "SELECT note_id, starred, is_screenshot, added_at FROM collection_items \
-                 WHERE collection_id = $1 AND starred ORDER BY added_at DESC",
+                 WHERE collection_id = $1 AND user_id = $2 AND starred ORDER BY added_at DESC",
             )
             .bind(collection_id)
+            .bind(user_id)
             .fetch_all(pool)
             .await?
         }
@@ -206,12 +217,14 @@ pub async fn list_items(
 
     Ok(Some(
         rows.into_iter()
-            .map(|(note_id, starred, is_screenshot, added_at)| CollectionItem {
-                note_id,
-                starred,
-                is_screenshot,
-                added_at,
-            })
+            .map(
+                |(note_id, starred, is_screenshot, added_at)| CollectionItem {
+                    note_id,
+                    starred,
+                    is_screenshot,
+                    added_at,
+                },
+            )
             .collect(),
     ))
 }
@@ -228,7 +241,8 @@ pub async fn set_starred(
     let row: Option<(Uuid, bool, bool, DateTime<Utc>)> = sqlx::query_as(
         "UPDATE collection_items ci SET starred = $1 \
          FROM collections c \
-         WHERE ci.collection_id = c.id AND c.id = $2 AND c.user_id = $3 AND ci.note_id = $4 \
+         WHERE ci.collection_id = c.id AND c.id = $2 AND c.user_id = $3 \
+           AND ci.user_id = $3 AND ci.note_id = $4 \
          RETURNING ci.note_id, ci.starred, ci.is_screenshot, ci.added_at",
     )
     .bind(starred)
@@ -238,10 +252,12 @@ pub async fn set_starred(
     .fetch_optional(pool)
     .await?;
 
-    Ok(row.map(|(note_id, starred, is_screenshot, added_at)| CollectionItem {
-        note_id,
-        starred,
-        is_screenshot,
-        added_at,
-    }))
+    Ok(row.map(
+        |(note_id, starred, is_screenshot, added_at)| CollectionItem {
+            note_id,
+            starred,
+            is_screenshot,
+            added_at,
+        },
+    ))
 }
