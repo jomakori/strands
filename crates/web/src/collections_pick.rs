@@ -17,6 +17,7 @@ use strands_api_types::CollectionItem;
 use uuid::Uuid;
 
 use crate::api;
+use crate::photos_pick;
 use crate::routes::Route;
 use crate::state::{self, EmptyNotice, RetryNotice, Skeleton};
 
@@ -176,6 +177,17 @@ fn NewAlbum(oncreated: EventHandler<()>) -> Element {
             if let Some(message) = error() {
                 p { class: "connector-error", "data-testid": "collection-create-error", "{message}" }
             }
+        }
+
+        p { class: "picker-intro",
+            "Photos can also be picked straight into the library, without an album: "
+            Link {
+                class: "inline-link",
+                "data-testid": "photos-import-start-pick",
+                to: Route::ConnectorScreen { id: photos_pick::PHOTOS_CONNECTOR_ID.to_owned() },
+                "pick without an album"
+            }
+            "."
         }
     }
 }

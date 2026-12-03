@@ -339,7 +339,7 @@ test.describe("photos picker at 390px", () => {
 
     const notice = page.locator('[data-testid="collections-pick"]');
     await expect(notice).toBeVisible();
-    await expect(notice).toContainText("Google Photos imports by picking");
+    await expect(notice).toContainText("Google Photos albums");
     assertNoDeadEnds(stub);
 
     // And it hands over to the pick that does work.
