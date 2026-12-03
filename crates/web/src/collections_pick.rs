@@ -13,11 +13,11 @@
 //! preview to import, so this screen *is* the import surface.
 
 use dioxus::prelude::*;
-use strands_api_types::CollectionItem;
+use strands_api_types::{PhotoPickResult, PhotoPickState, PhotoSession};
 use uuid::Uuid;
 
 use crate::api;
-use crate::photos_pick;
+use crate::photos_pick::{PHOTOS_CONNECTOR_ID, PHOTOS_POLL, pick_state_key, receipt_line};
 use crate::routes::Route;
 use crate::state::{self, EmptyNotice, RetryNotice, Skeleton};
 
@@ -39,7 +39,7 @@ fn photo_count(count: i64) -> String {
 #[component]
 pub fn CollectionsPickOnly() -> Element {
     let mut attempt = use_signal(|| 0_u32);
-    let mut open = use_signal(|| None::<Uuid>);
+    let mut open = use_signal(|| None::<(Uuid, String)>);
     let collections = use_resource(move || async move {
         let _ = attempt();
         api::list_collections().await
@@ -85,14 +85,16 @@ pub fn CollectionsPickOnly() -> Element {
                                                 let name = album.name.clone();
                                                 let cover = album.cover_note_id;
                                                 let count = photo_count(album.item_count);
+                                                let label = format!("Open {name}, {count}");
+                                                let opened = name.clone();
                                                 rsx! {
                                                     li { class: "album-card", key: "{id}",
                                                         button {
                                                             class: "album-open",
                                                             "data-testid": "collection-card",
                                                             "data-collection-id": "{id}",
-                                                            onclick: move |_| open.set(Some(id)),
-                                                            "aria-label": "Open {name}, {count}",
+                                                            onclick: move |_| open.set(Some((id, opened.clone()))),
+                                                            "aria-label": "{label}",
                                                             if let Some(note_id) = cover {
                                                                 img {
                                                                     class: "album-cover",
@@ -114,10 +116,14 @@ pub fn CollectionsPickOnly() -> Element {
                                 }
                             }
                         },
-                        Some(id) => rsx! {
+                        Some((id, name)) => rsx! {
                             AlbumView {
                                 collection_id: id,
-                                onback: move |_| open.set(None),
+                                name,
+                                onback: move |_| {
+                                    attempt += 1;
+                                    open.set(None);
+                                },
                             }
                         },
                     }
@@ -184,7 +190,7 @@ fn NewAlbum(oncreated: EventHandler<()>) -> Element {
             Link {
                 class: "inline-link",
                 "data-testid": "photos-import-start-pick",
-                to: Route::ConnectorScreen { id: photos_pick::PHOTOS_CONNECTOR_ID.to_owned() },
+                to: Route::ConnectorScreen { id: PHOTOS_CONNECTOR_ID.to_owned() },
                 "pick without an album"
             }
             "."
@@ -192,14 +198,64 @@ fn NewAlbum(oncreated: EventHandler<()>) -> Element {
     }
 }
 
-/// One album, opened: its photos in a grid, plus the way back.
+/// One album, opened: its photos, and the one way more arrive.
+///
+/// Adding is a pick bound to this album (`POST …/collections/{id}/pick`): Google
+/// still owns the choosing, because its API publishes no album listing, but the
+/// photos come back filed here rather than into whatever tag the import guessed.
 #[component]
-fn AlbumView(collection_id: Uuid, onback: EventHandler<MouseEvent>) -> Element {
+fn AlbumView(collection_id: Uuid, name: String, onback: EventHandler<MouseEvent>) -> Element {
     let mut attempt = use_signal(|| 0_u32);
+    let mut pick = use_signal(|| None::<PhotoSession>);
+    let mut added = use_signal(|| None::<PhotoPickResult>);
+    let mut pick_error = use_signal(|| None::<String>);
+    let mut starting = use_signal(|| false);
+
     let items = use_resource(move || async move {
         let _ = attempt();
         api::collection_items(collection_id).await
     });
+
+    // Same timer shape as the pick panel: it reads the open session each tick,
+    // so opening a pick needs no new future and finishing one no cancellation.
+    use_future(move || async move {
+        loop {
+            if let Some(open) = pick() {
+                match api::photos_pick(&open.session_id).await {
+                    Ok(result) => match result.state {
+                        PhotoPickState::Pending => {}
+                        PhotoPickState::Imported | PhotoPickState::Empty => {
+                            pick.set(None);
+                            pick_error.set(None);
+                            added.set(Some(result));
+                            attempt += 1;
+                        }
+                        PhotoPickState::Expired => {
+                            // The server already opened the replacement.
+                            pick.set(result.session.clone());
+                            added.set(None);
+                            pick_error.set(Some(
+                                "That pick lapsed before the photos came back. A new one is open; pick again."
+                                    .to_owned(),
+                            ));
+                        }
+                    },
+                    Err(error) => {
+                        pick.set(None);
+                        pick_error.set(Some(format!("Could not read the pick: {error}")));
+                    }
+                }
+            }
+            gloo_timers::future::TimeoutFuture::new(PHOTOS_POLL).await;
+        }
+    });
+
+    let open_pick = pick();
+    let receipt = added();
+    let photo_total = match &*items.read() {
+        Some(Ok(list)) => Some(photo_count(list.len() as i64)),
+        _ => None,
+    };
 
     rsx! {
         div { "data-testid": "album-view",
@@ -210,11 +266,70 @@ fn AlbumView(collection_id: Uuid, onback: EventHandler<MouseEvent>) -> Element {
                     onclick: move |event| onback.call(event),
                     "← Albums"
                 }
-                h1 { class: "name", id: "import-title", "Album" }
-                if let Some(Ok(list)) = &*items.read() {
-                    span { class: "album-count", "data-testid": "album-count", "{photo_count(list.len() as i64)}" }
+                h1 { class: "name", id: "import-title", "{name}" }
+                if let Some(total) = photo_total {
+                    span { class: "album-count", "data-testid": "album-count", "{total}" }
+                }
+                if let Some(open) = open_pick.as_ref() {
+                    a {
+                        class: "button button-primary",
+                        "data-testid": "album-picker-link",
+                        href: "{open.picker_uri}",
+                        target: "_blank",
+                        rel: "noreferrer",
+                        "Open Google Photos picker"
+                    }
+                } else {
+                    button {
+                        class: "button button-primary",
+                        "data-testid": "album-add",
+                        r#type: "button",
+                        disabled: starting(),
+                        onclick: move |_| {
+                            starting.set(true);
+                            pick_error.set(None);
+                            added.set(None);
+                            spawn(async move {
+                                match api::collection_pick(collection_id).await {
+                                    Ok(started) => pick.set(Some(started)),
+                                    Err(error) => pick_error.set(Some(format!(
+                                        "Could not open a pick for this album: {}",
+                                        state::describe(&error)
+                                    ))),
+                                }
+                                starting.set(false);
+                            });
+                        },
+                        if starting() { "Opening…" } else { "Add photos" }
+                    }
                 }
             }
+
+            if open_pick.is_some() {
+                p { class: "photo-pick-hint", "aria-live": "polite",
+                    "Pick the photos in that tab. They are filed into this album, and this page fills in on its own."
+                }
+            } else if let Some(result) = receipt.as_ref() {
+                p { class: "photo-pick-line", "aria-live": "polite", "data-testid": "album-receipt",
+                    "data-pick-state": "{pick_state_key(result.state)}",
+                    "{receipt_line(result)}"
+                }
+            }
+
+            if let Some(message) = pick_error() {
+                div { "data-testid": "album-pick-error",
+                    p { class: "connector-error", "{message}" }
+                    // The likeliest cause is a grant that lapsed, and the panel that
+                    // reconnects is the connector screen, not this album.
+                    Link {
+                        class: "inline-link",
+                        "data-testid": "album-pick-connect",
+                        to: Route::ConnectorScreen { id: PHOTOS_CONNECTOR_ID.to_owned() },
+                        "Check the Google Photos connection"
+                    }
+                }
+            }
+
             match &*items.read() {
                 None => rsx! { Skeleton { lines: 3, label: "Loading photos…" } },
                 Some(Err(error)) => rsx! {
@@ -227,22 +342,22 @@ fn AlbumView(collection_id: Uuid, onback: EventHandler<MouseEvent>) -> Element {
                     div { "data-testid": "album-empty",
                         EmptyNotice {
                             title: "Nothing in this album yet.".to_owned(),
-                            hint: "Photos land here when a pick is filed into it.".to_owned(),
+                            hint: "Add photos above; they are filed here and stay put on the next pick.".to_owned(),
                         }
                     }
                 },
                 Some(Ok(photos)) => rsx! {
                     ul { class: "photo-grid", "data-testid": "album-items",
-                        for photo in photos.iter() {{
-                            let photo: &CollectionItem = photo;
+                        for (index, photo) in photos.iter().enumerate() {{
                             let note_id = photo.note_id;
+                            let alt = format!("Photo {} of {}", index + 1, photos.len());
                             rsx! {
                                 li { class: "photo-cell", key: "{note_id}",
                                     img {
                                         class: "photo-thumb",
                                         "data-testid": "album-item",
                                         src: thumbnail_url(note_id),
-                                        alt: "",
+                                        alt: "{alt}",
                                         loading: "lazy",
                                     }
                                 }
