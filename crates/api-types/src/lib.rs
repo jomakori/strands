@@ -54,6 +54,6 @@ pub use summary::{
 pub use tag::{NewTag, TagDetail, TagSummary};
 pub use thread::{NewThread, ThreadDetail, ThreadSummary};
 pub use whatsapp::{
-    WHATSAPP_DISCLOSURE, WhatsAppAllowlist, WhatsAppChat, WhatsAppImportReport, WhatsAppLinkState,
-    WhatsAppStatus,
+    WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppChat, WhatsAppImportReport,
+    WhatsAppLinkState, WhatsAppStatus,
 };

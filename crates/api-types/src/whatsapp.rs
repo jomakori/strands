@@ -70,6 +70,16 @@ pub struct WhatsAppStatus {
     pub last_error: Option<String>,
 }
 
+/// `POST /api/v1/whatsapp/chats`: add a chat before the phone has reported it.
+///
+/// `number` accepts a bare number, one with `+ - ( )` and spaces, or a full
+/// `...@s.whatsapp.net` JID — whatever the client happened to have on hand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppAddChat {
+    pub number: String,
+    pub display_name: Option<String>,
+}
+
 /// `PUT /api/v1/whatsapp/allowlist`.
 ///
 /// Replaces the whole list: the client sends the chats it wants, and anything

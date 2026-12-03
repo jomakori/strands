@@ -18,7 +18,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use strands_api_types::{
-    WhatsAppAllowlist, WhatsAppImportReport, WhatsAppLinkState, WhatsAppStatus,
+    WhatsAppAddChat, WhatsAppAllowlist, WhatsAppImportReport, WhatsAppLinkState, WhatsAppStatus,
 };
 use strands_core::{Registry as CoreRegistry, UserId};
 use strands_server::app::{AppState, router};
@@ -294,6 +294,43 @@ impl Harness {
             .await
             .expect("router response")
             .status()
+    }
+
+    async fn add_chat(
+        &self,
+        user: &User,
+        number: &str,
+        display_name: Option<&str>,
+    ) -> (StatusCode, WhatsAppStatus) {
+        let body = serde_json::to_vec(&WhatsAppAddChat {
+            number: number.to_owned(),
+            display_name: display_name.map(str::to_owned),
+        })
+        .expect("encode add chat");
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/whatsapp/chats")
+            .header(header::COOKIE, &user.cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("build add chat request");
+        let response = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("read add chat body");
+        let status_body = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            panic!(
+                "decode add chat response ({status}): {error}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, status_body)
     }
 
     async fn disconnect(&self, user: &User) -> StatusCode {
@@ -854,6 +891,7 @@ async fn whatsapp_endpoints_require_a_session() {
         ("POST", "/api/v1/whatsapp/import"),
         ("POST", "/api/v1/whatsapp/sync"),
         ("POST", "/api/v1/whatsapp/disconnect"),
+        ("POST", "/api/v1/whatsapp/chats"),
     ] {
         let request = Request::builder()
             .method(method)
@@ -874,6 +912,66 @@ async fn whatsapp_endpoints_require_a_session() {
             "{method} {uri} must reject an anonymous caller"
         );
     }
+}
+
+#[tokio::test]
+async fn add_chat_by_number_allowlists_it_and_is_idempotent() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    harness.open_session(&user).await;
+
+    let (status, body) = harness.add_chat(&user, "+1 (555) 123-4567", None).await;
+    assert_eq!(status, StatusCode::OK, "add chat failed: {body:?}");
+    let jid = "15551234567@s.whatsapp.net";
+    assert_eq!(body.allowlist, vec![jid.to_owned()]);
+    let chat = body
+        .chats
+        .iter()
+        .find(|chat| chat.jid == jid)
+        .expect("added chat is listed");
+    assert_eq!(chat.display_name.as_deref(), Some("15551234567"));
+    assert!(chat.allowed, "an added number is allowlisted immediately");
+
+    // Adding the same number again renames rather than duplicating.
+    let (status, body) = harness.add_chat(&user, jid, Some("Ana")).await;
+    assert_eq!(status, StatusCode::OK, "re-add failed: {body:?}");
+    assert_eq!(body.allowlist, vec![jid.to_owned()], "no duplicate entry");
+    let chats: Vec<_> = body.chats.iter().filter(|chat| chat.jid == jid).collect();
+    assert_eq!(chats.len(), 1, "re-adding must not duplicate the chat");
+    assert_eq!(chats[0].display_name.as_deref(), Some("Ana"));
+}
+
+#[tokio::test]
+async fn add_chat_rejects_junk_numbers() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    harness.open_session(&user).await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/whatsapp/chats")
+        .header(header::COOKIE, &user.cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&WhatsAppAddChat {
+                number: "not a number".to_owned(),
+                display_name: None,
+            })
+            .expect("encode add chat"),
+        ))
+        .expect("build add chat request");
+    let status = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router response")
+        .status();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

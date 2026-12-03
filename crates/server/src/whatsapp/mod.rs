@@ -11,14 +11,16 @@ pub mod live;
 pub mod qr;
 pub mod store;
 
+use std::collections::HashMap;
+
 use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use strands_api_types::{
-    WHATSAPP_DISCLOSURE, WhatsAppAllowlist, WhatsAppChat, WhatsAppImportReport, WhatsAppLinkState,
-    WhatsAppStatus,
+    WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppChat, WhatsAppImportReport,
+    WhatsAppLinkState, WhatsAppStatus,
 };
 use strands_core::UserId;
 use uuid::Uuid;
@@ -26,7 +28,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::AppError;
-use bridge::{AllowList, BufferedMessage, Jid, LinkState, WhatsAppSession, select};
+use bridge::{AllowList, BufferedMessage, ChatSummary, Jid, LinkState, WhatsAppSession, select};
 use store::{SessionCipher, StoredChat};
 
 /// Mount the link under the versioned API.
@@ -39,6 +41,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/whatsapp/import", post(import))
         .route("/api/v1/whatsapp/sync", post(sync_now))
         .route("/api/v1/whatsapp/disconnect", post(disconnect))
+        .route("/api/v1/whatsapp/chats", post(add_chat))
 }
 
 async fn status(
@@ -170,6 +173,61 @@ async fn disconnect(
     Ok(Json(build_status(&state, user.id).await?))
 }
 
+/// Add a chat by phone number, before the phone has ever reported it.
+async fn add_chat(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Json(body): Json<WhatsAppAddChat>,
+) -> Result<Json<WhatsAppStatus>, AppError> {
+    let jid = parse_number(&body.number)?;
+    let row = store::connector(&state.pool, user.id).await?;
+    let mut allowlist = row.allowlist;
+    allowlist.insert(jid.clone());
+    store::save_allowlist(&state.pool, row.id, &allowlist).await?;
+    let display_name = body.display_name.unwrap_or_else(|| default_display_name(&jid));
+    store::upsert_chat(
+        &state.pool,
+        user.id,
+        &ChatSummary {
+            jid,
+            display_name: Some(display_name),
+            is_group: false,
+        },
+    )
+    .await?;
+    Ok(Json(build_status(&state, user.id).await?))
+}
+
+/// Parse a phone number or a full JID into a direct-chat [`Jid`].
+///
+/// Accepts `+1 555 123 4567`, `15551234567`, or a full `...@s.whatsapp.net`
+/// address; anything else (empty, or carrying a non-digit once the usual
+/// formatting characters are stripped) is rejected with the accepted forms.
+fn parse_number(number: &str) -> Result<Jid, AppError> {
+    let accepted = "a phone number such as +1 555 123 4567 or 15551234567, \
+                     or a full ...@s.whatsapp.net JID";
+    if number.contains('@') {
+        return Jid::parse(number)
+            .map_err(|error| AppError::BadRequest(format!("{error}: expected {accepted}")));
+    }
+    let digits: String = number
+        .chars()
+        .filter(|char| !matches!(char, '+' | '-' | '(' | ')' | ' '))
+        .collect();
+    if digits.is_empty() || !digits.chars().all(|char| char.is_ascii_digit()) {
+        return Err(AppError::BadRequest(format!(
+            "not a phone number: expected {accepted}"
+        )));
+    }
+    Jid::parse(&format!("{digits}@s.whatsapp.net"))
+        .map_err(|error| AppError::BadRequest(format!("{error}: expected {accepted}")))
+}
+
+/// The digits a parsed JID carries, used as the chat's name when none was given.
+fn default_display_name(jid: &Jid) -> String {
+    jid.as_str().split('@').next().unwrap_or_default().to_owned()
+}
+
 /// Select, write, then consume: a failed write leaves the buffer intact.
 async fn drain_into_notes(
     state: &AppState,
@@ -226,6 +284,22 @@ async fn drain_into_notes(
     })
 }
 
+/// Same jid set and same display_name per jid, in either order.
+fn chats_match(live: &[ChatSummary], stored: &[StoredChat]) -> bool {
+    if live.len() != stored.len() {
+        return false;
+    }
+    let stored_by_jid: HashMap<&str, Option<&str>> = stored
+        .iter()
+        .map(|chat| (chat.jid.as_str(), chat.display_name.as_deref()))
+        .collect();
+    live.iter().all(|chat| {
+        stored_by_jid
+            .get(chat.jid.as_str())
+            .is_some_and(|name| *name == chat.display_name.as_deref())
+    })
+}
+
 async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus, AppError> {
     let row = store::connector(&state.pool, user_id).await?;
     let session = state.whatsapp.session(user_id);
@@ -243,6 +317,11 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
         .map(|session| session.chats())
         .unwrap_or_default();
     let stored = store::chats(&state.pool, user_id).await?;
+    // Memory is the only complete copy after a history push: persist it here
+    // so a restart (which empties the in-memory map) does not lose the list.
+    if !live.is_empty() && !chats_match(&live, &stored) {
+        store::save_chats(&state.pool, user_id, &live).await?;
+    }
     // Per-chat backlog size, so the client can show what is waiting without
     // pulling the messages themselves.
     let buffered = session
@@ -370,4 +449,42 @@ async fn current_category(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Uuid, Ap
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| AppError::BadRequest("create a category before importing".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_bare_number() {
+        let jid = parse_number("15551234567").expect("digits only");
+        assert_eq!(jid.as_str(), "15551234567@s.whatsapp.net");
+    }
+
+    #[test]
+    fn parses_a_number_with_plus_dashes_and_spaces() {
+        let jid = parse_number("+1 (555) 123-4567").expect("formatted number");
+        assert_eq!(jid.as_str(), "15551234567@s.whatsapp.net");
+    }
+
+    #[test]
+    fn parses_a_full_jid() {
+        let jid = parse_number("15551234567@s.whatsapp.net").expect("full jid");
+        assert_eq!(jid.as_str(), "15551234567@s.whatsapp.net");
+    }
+
+    #[test]
+    fn rejects_junk() {
+        let error = parse_number("not a number").expect_err("junk is rejected");
+        match error {
+            AppError::BadRequest(message) => assert!(message.contains("expected")),
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_an_empty_number() {
+        assert!(parse_number("").is_err());
+        assert!(parse_number("   ").is_err());
+    }
 }
