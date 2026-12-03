@@ -8,6 +8,7 @@ pub mod api;
 pub mod app;
 pub mod auth;
 pub mod build_info;
+pub mod collections;
 pub mod config;
 pub mod connectors;
 pub mod db;
