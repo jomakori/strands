@@ -248,14 +248,14 @@ test.describe("whatsapp conversation picker", () => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await openPicker(page);
     await page.screenshot({
-      path: "../docs/media/ui/whatsapp-picker/whatsapp-picker-1280.png",
+      path: "captures/whatsapp-picker-1280.png",
       fullPage: true,
     });
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator('[data-testid="wa-chat-row"]').first().scrollIntoViewIfNeeded();
     await page.screenshot({
-      path: "../docs/media/ui/whatsapp-picker/whatsapp-picker-390.png",
+      path: "captures/whatsapp-picker-390.png",
       fullPage: true,
     });
   });
