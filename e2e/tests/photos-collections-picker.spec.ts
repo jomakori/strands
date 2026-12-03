@@ -101,7 +101,7 @@ test.use({ storageState: signedIn });
 test.describe("Google Photos album picker", () => {
   test("lists the albums with their counts and covers", async ({ page }) => {
     await stubApi(page);
-    await page.goto("/connectors/google_photos/import");
+    await page.goto("/connectors/photos/import");
     await awaitSplashGone(page);
 
     const grid = page.getByTestId("album-grid");
@@ -129,7 +129,7 @@ test.describe("Google Photos album picker", () => {
     let list = albums;
     const seen = await stubApi(page, { albums: () => list });
 
-    await page.goto("/connectors/google_photos/import");
+    await page.goto("/connectors/photos/import");
     await awaitSplashGone(page);
 
     await page.getByTestId("collection-name-input").fill("  Porto  ");
@@ -156,7 +156,7 @@ test.describe("Google Photos album picker", () => {
   test("an account with no albums gets an empty state, not a blank page", async ({ page }) => {
     await stubApi(page, { albums: () => [] });
 
-    await page.goto("/connectors/google_photos/import");
+    await page.goto("/connectors/photos/import");
     await awaitSplashGone(page);
 
     await expect(page.getByTestId("collections-empty")).toBeVisible();
@@ -168,7 +168,7 @@ test.describe("Google Photos album picker", () => {
   test("opening an album shows its photos and goes back to the grid", async ({ page }) => {
     await stubApi(page);
 
-    await page.goto("/connectors/google_photos/import");
+    await page.goto("/connectors/photos/import");
     await awaitSplashGone(page);
 
     await page.getByTestId("collection-card").first().click();
@@ -191,7 +191,7 @@ test.describe("Google Photos album picker", () => {
   test("an empty album says so instead of an empty grid", async ({ page }) => {
     await stubApi(page);
 
-    await page.goto("/connectors/google_photos/import");
+    await page.goto("/connectors/photos/import");
     await awaitSplashGone(page);
 
     await page.getByTestId("collection-card").nth(1).click();
@@ -203,7 +203,7 @@ test.describe("Google Photos album picker", () => {
   test("captures the album grid", async ({ page }, testInfo) => {
     await stubApi(page);
 
-    await page.goto("/connectors/google_photos/import");
+    await page.goto("/connectors/photos/import");
     await awaitSplashGone(page);
     await expect(page.getByTestId("album-grid")).toBeVisible();
 

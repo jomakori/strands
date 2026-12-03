@@ -337,7 +337,7 @@ test.describe("photos picker at 390px", () => {
     // the one path that could reach `/preview` and `/import` unguarded.
     await page.goto("/connectors/photos/import");
 
-    const notice = page.locator('[data-testid="photos-import-pick-only"]');
+    const notice = page.locator('[data-testid="collections-pick"]');
     await expect(notice).toBeVisible();
     await expect(notice).toContainText("Google Photos imports by picking");
     assertNoDeadEnds(stub);
@@ -419,12 +419,12 @@ test.describe("photos picker on desktop", () => {
     assertNoDeadEnds(stub);
   });
 
-  test("the wizard route shows the pick notice, not a preview", async ({ page }) => {
+  test("the wizard route shows the album picker, not a preview", async ({ page }) => {
     desktopOnly();
     const stub = await stubApi(page, { connectors: [PHOTOS] });
 
     await page.goto("/connectors/photos/import");
-    await expect(page.locator('[data-testid="photos-import-pick-only"]')).toBeVisible();
+    await expect(page.locator('[data-testid="collections-pick"]')).toBeVisible();
     assertNoDeadEnds(stub);
   });
 });
