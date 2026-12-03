@@ -3,6 +3,7 @@
 mod account;
 mod api;
 mod capture;
+mod collections_pick;
 mod compose;
 mod connector;
 mod constellation;

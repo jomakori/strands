@@ -100,9 +100,43 @@ refusal is deliberate: the pick *is* the preview and the import, in one round
 trip, so the generic path has nothing truthful to return. A `503` here is not a
 missing token, not a misconfiguration, and not something a reconnect fixes.
 
-The UI does not take that path: the Photos row starts a pick and polls the
-session routes instead (`crates/web/src/photos_pick.rs:11-20`), so the `503` is
-reachable only by calling the generic endpoints directly.
+The UI does not take that path: the Photos import screen browses albums and
+starts picks from them (`crates/web/src/collections_pick.rs`), and the connector
+screen starts an unbound pick (`crates/web/src/photos_pick.rs:11-20`); both poll
+the session routes, so the `503` is reachable only by calling the generic
+endpoints directly.
+
+## Albums: where a pick lands
+
+Google's library API exposes no albums, so the albums on the import screen are
+Strands' own: a row in `collections`, filled by picks the account makes.
+
+- `migrations/0016_collections.sql` holds `collections` (id, user_id, name,
+  created_at) and `collection_items` (collection_id, note_id, added_at), both
+  scoped by `user_id` like every other table.
+- `GET /api/v1/collections` lists them with a count and a cover note
+  (`store::list_summaries`), and `POST /api/v1/collections` names a new one
+  (`crates/server/src/collections/{mod,store}.rs`).
+- `GET /api/v1/collections/{id}/items` lists what an album holds, and
+  `POST /api/v1/collections/{id}/pick` opens a pick **bound to that collection**,
+  so the import files each picked photo into it instead of a guessed tag
+  (`crates/server/src/collections/mod.rs:42`, `:170`).
+
+The screen is `crates/web/src/collections_pick.rs`, mounted at
+`/connectors/photos/import` (`crates/web/src/import.rs`, `ImportWizard`): a grid
+of albums with counts and covers, a name field for a new one, and an album view
+that owns the add-photos button and the receipt of the last pick. An account
+with no albums sees an empty notice, not an empty grid.
+
+Browsing the account's own albums replaces Google's picker screen, which showed
+nothing for an account with no app-created content. Google still owns the
+choosing: "Add photos" starts a pick, and what comes back is filed into the
+album that started it. A lapsed pick resumes on the server's replacement
+session, exactly as an unbound pick does.
+
+An album is optional. The grid's footer links to the connector screen, which
+still hosts the unbound pick for photos that belong in the library but in no
+album.
 
 ## Credentials the deploy supplies
 
