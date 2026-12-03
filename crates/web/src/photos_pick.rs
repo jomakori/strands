@@ -102,6 +102,12 @@ pub fn PhotoPicker(status: Option<ConnectorStatus>) -> Element {
 
     rsx! {
         section { class: "photo-picker", "data-testid": "photo-picker",
+            Link {
+                class: "inline-link",
+                "data-testid": "photos-albums-link",
+                to: Route::ImportWizard { id: PHOTOS_CONNECTOR_ID.to_owned() },
+                "Browse albums"
+            }
             if let Some(open) = open.as_ref() {
                 div { class: "photo-pick-waiting",
                     a {

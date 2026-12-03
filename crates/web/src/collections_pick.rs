@@ -60,6 +60,7 @@ pub fn CollectionsPickOnly() -> Element {
                             p { class: "picker-intro",
                                 "Google does not publish your albums, so these are the albums Strands keeps: pick one to see its photos."
                             }
+                            NewAlbum { oncreated: move |_| attempt += 1 }
                             match &*collections.read() {
                                 None => rsx! { Skeleton { lines: 3, label: "Loading albums…" } },
                                 Some(Err(error)) => rsx! {
@@ -69,7 +70,6 @@ pub fn CollectionsPickOnly() -> Element {
                                     }
                                 },
                                 Some(Ok(albums)) => rsx! {
-                                    NewAlbum { oncreated: move |_| attempt += 1 }
                                     if albums.is_empty() {
                                         div { "data-testid": "collections-empty",
                                             EmptyNotice {

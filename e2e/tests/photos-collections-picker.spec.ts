@@ -8,6 +8,20 @@ import { awaitSplashGone } from "../support/splash";
 // file pins is the screen's behaviour — the grid, the counts, creating an album, an empty
 // account, and opening one album's photos — not Google's picker.
 
+/// The Photos row as the server describes it, so the panel — and the albums link it carries —
+/// renders the way it does in the app.
+const PHOTOS_CONNECTOR = {
+  id: "photos",
+  label: "Google Photos",
+  scopes: ["https://www.googleapis.com/auth/photometadata"],
+  status: "connected",
+  error: null,
+};
+
+/// A 1x1 transparent PNG, so covers are asserted by pixels rather than by src alone.
+const PNG_PIXEL =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
 const NOTE_A = "11111111-1111-4111-8111-111111111111";
 const NOTE_B = "22222222-2222-4222-8222-222222222222";
 const ALBUM_ID = "33333333-3333-4333-8333-333333333333";
@@ -50,7 +64,7 @@ function json(route: Route, body: unknown, statusCode = 200) {
 // whether the grid merely grew.
 async function stubApi(
   page: Page,
-  options: { albums?: () => Album[] } = {},
+  options: { albums?: () => Album[]; failList?: boolean } = {},
 ): Promise<string[]> {
   const current = options.albums ?? (() => albums);
   const seen: string[] = [];
@@ -60,10 +74,14 @@ async function stubApi(
     const path = new URL(request.url()).pathname;
 
     if (path.endsWith("/me")) return json(route, PROFILE);
+    if (path.endsWith("/connectors") && request.method() === "GET") {
+      return json(route, [PHOTOS_CONNECTOR]);
+    }
     if (path.endsWith("/categories")) return json(route, []);
     if (path.endsWith("/tags") && request.method() === "GET") return json(route, []);
 
     if (path.endsWith("/collections") && request.method() === "GET") {
+      if (options.failList) return json(route, { error: "database is unavailable" }, 500);
       return json(route, current());
     }
 
@@ -88,6 +106,16 @@ async function stubApi(
 
     if (path.endsWith(`/collections/${EMPTY_ALBUM_ID}/items`) && request.method() === "GET") {
       return json(route, []);
+    }
+
+    // A real pixel, so a cover that never loads fails the assertion below instead of passing on
+    // its src alone.
+    if (path.endsWith("/thumbnail")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: Buffer.from(PNG_PIXEL, "base64"),
+      });
     }
 
     return route.fulfill({ status: 404, body: `unexpected request ${path}` });
@@ -117,10 +145,11 @@ test.describe("Google Photos album picker", () => {
     await expect(cards.nth(1).getByTestId("collection-count")).toHaveText("0 photos");
 
     // Only an album with a member note can show a cover; the blank one keeps the same box.
-    await expect(cards.nth(0).locator("img.album-cover")).toHaveAttribute(
-      "src",
-      `/api/v1/notes/${NOTE_A}/thumbnail`,
-    );
+    const cover = cards.nth(0).locator("img.album-cover");
+    await expect(cover).toHaveAttribute("src", `/api/v1/notes/${NOTE_A}/thumbnail`);
+    await expect
+      .poll(() => cover.evaluate((img: HTMLImageElement) => img.naturalWidth))
+      .toBeGreaterThan(0);
     await expect(cards.nth(1).locator("img.album-cover")).toHaveCount(0);
     await expect(cards.nth(1).locator(".album-cover-empty")).toHaveCount(1);
   });
@@ -198,6 +227,33 @@ test.describe("Google Photos album picker", () => {
 
     await expect(page.getByTestId("album-empty")).toBeVisible();
     await expect(page.getByTestId("album-item")).toHaveCount(0);
+  });
+
+  test("a failed album list still lets the user name one and leave", async ({ page }) => {
+    await stubApi(page, { failList: true });
+    await page.goto("/connectors/photos/import");
+    await awaitSplashGone(page);
+
+    await expect(page.getByText("Could not read the albums")).toBeVisible();
+    await expect(page.getByTestId("collection-name-input")).toBeVisible();
+    await expect(page.getByTestId("photos-import-start-pick")).toBeVisible();
+  });
+
+  test("the Photos row links here, so the albums are reachable without a typed URL", async ({
+    page,
+  }) => {
+    await stubApi(page);
+    await page.goto("/");
+    await expect(page.locator("#account-link")).toBeVisible();
+    await page.keyboard.press(",");
+    await expect(page).toHaveURL(/\/settings$/);
+
+    const link = page.getByTestId("photos-albums-link");
+    await expect(link).toBeVisible();
+    await link.click();
+
+    await expect(page).toHaveURL(/\/connectors\/photos\/import$/);
+    await expect(page.getByTestId("album-grid")).toBeVisible();
   });
 
   test("captures the album grid", async ({ page }, testInfo) => {
