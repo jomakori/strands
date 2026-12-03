@@ -18,7 +18,7 @@ use strands_api_types::{
     ConnectorPreview, ConnectorSummary, EditSummaryRequest, GenerateSummaryRequest,
     JudgeLinksResponse, LinkSummary, NewTag, NewThread, PhotoPickResult, PhotoSession, Profile,
     SearchResult, SummaryHistory, SummaryVersion, TagDetail, TagSummary, ThreadDetail,
-    ThreadSummary, WhatsAppImportReport, WhatsAppStatus,
+    ThreadSummary, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppImportReport, WhatsAppStatus,
 };
 use uuid::Uuid;
 
@@ -30,8 +30,11 @@ use crate::session;
 pub enum ApiError {
     /// `fetch` failed, or the body was not valid JSON for the target type.
     Network(gloo_net::Error),
-    /// The server answered with a non-2xx status.
+    /// The server answered with a non-2xx status and no readable reason.
     Status(u16),
+    /// The server answered with a non-2xx status and its own reason, which a
+    /// form shows verbatim rather than restating as a number.
+    Rejected(String),
 }
 
 impl std::fmt::Display for ApiError {
@@ -39,6 +42,7 @@ impl std::fmt::Display for ApiError {
         match self {
             Self::Network(error) => write!(f, "network error: {error}"),
             Self::Status(status) => write!(f, "server returned {status}"),
+            Self::Rejected(reason) => write!(f, "{reason}"),
         }
     }
 }
@@ -254,6 +258,32 @@ pub async fn whatsapp_disconnect() -> Result<WhatsAppStatus, ApiError> {
     post_no_body("/api/v1/whatsapp/disconnect").await
 }
 
+/// `POST /api/v1/whatsapp/chats` — create a chat the phone has not reported
+/// yet, by number, allowlisting it in the same call. The answer is the whole
+/// status payload so the picker can show the new row without a second read.
+pub async fn whatsapp_add_chat(
+    number: String,
+    display_name: Option<String>,
+) -> Result<WhatsAppStatus, ApiError> {
+    let body = WhatsAppAddChat {
+        number,
+        display_name,
+    };
+    post_json("/api/v1/whatsapp/chats", &body).await
+}
+
+/// `PUT /api/v1/whatsapp/allowlist` — replace the whole list with `jids`:
+/// anything absent stops being imported, and an unknown jid answers 400.
+pub async fn whatsapp_set_allowlist(jids: Vec<String>) -> Result<WhatsAppStatus, ApiError> {
+    put_json("/api/v1/whatsapp/allowlist", &WhatsAppAllowlist { jids }).await
+}
+
+/// `POST /api/v1/whatsapp/import` — import the allowlisted backlog as it
+/// stands, without asking the phone for more first.
+pub async fn whatsapp_import() -> Result<WhatsAppImportReport, ApiError> {
+    post_no_body("/api/v1/whatsapp/import").await
+}
+
 /// Where the Google Photos grant starts. Rendered as a link, not fetched: the
 /// route answers with a 302 into Google's consent screen, which only a browser
 /// navigation can follow.
@@ -300,6 +330,12 @@ async fn post_json<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> Re
     decode(Request::post(path).json(body)?.send().await?).await
 }
 
+/// Shared PUT-and-decode: same body handling as [`post_json`], for the one
+/// route that replaces a list instead of adding to it.
+async fn put_json<T: DeserializeOwned>(path: &str, body: &impl Serialize) -> Result<T, ApiError> {
+    decode(Request::put(path).json(body)?.send().await?).await
+}
+
 /// Shared POST-and-decode for the routes that take no body (pair, sync,
 /// disconnect): the server reads the caller's session, nothing else.
 async fn post_no_body<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
@@ -323,8 +359,23 @@ fn status_error(status: u16) -> ApiError {
 }
 
 async fn decode<T: DeserializeOwned>(response: gloo_net::http::Response) -> Result<T, ApiError> {
-    if !response.ok() {
-        return Err(status_error(response.status()));
+    if response.ok() {
+        return Ok(response.json().await?);
     }
-    Ok(response.json().await?)
+    let status = response.status();
+    if status == 401 {
+        return Err(status_error(status));
+    }
+    // A rejection body is the server's own sentence (`{"error": …}`), which a
+    // form shows as-is; a body it cannot read stays a bare status.
+    match response.json::<ErrorBody>().await {
+        Ok(ErrorBody { error }) => Err(ApiError::Rejected(error)),
+        Err(_) => Err(status_error(status)),
+    }
+}
+
+/// The shape [`AppError`] serializes into (see `crates/server/src/error.rs`).
+#[derive(serde::Deserialize)]
+struct ErrorBody {
+    error: String,
 }

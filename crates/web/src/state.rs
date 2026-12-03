@@ -47,8 +47,6 @@ pub fn RetryNotice(message: String, onretry: EventHandler<MouseEvent>) -> Elemen
 /// sync would be a lie they cannot act on: those three read the connection
 /// state instead. Both the import picker and the Settings row read these, so the
 /// two cannot drift apart.
-pub const WHATSAPP_ZERO_CHAT_TITLE: &str = "WhatsApp history has not synced yet.";
-pub const WHATSAPP_ZERO_CHAT_HINT: &str = "Chats appear here as the sync arrives; reopen this screen once the phone has sent its history.";
 /// The same reason as one line, for a receipt that would otherwise read
 /// `Imported 0 notes from 0 chats`.
 pub const WHATSAPP_ZERO_CHAT_LINE: &str = "WhatsApp history has not synced yet, so there is nothing to import. Chats appear as the sync arrives.";
@@ -92,5 +90,6 @@ pub fn describe(error: &ApiError) -> String {
         ApiError::Status(401) => "you are signed out".to_owned(),
         ApiError::Status(404) => "not found".to_owned(),
         ApiError::Status(status) => format!("server returned {status}"),
+        ApiError::Rejected(reason) => reason.clone(),
     }
 }
