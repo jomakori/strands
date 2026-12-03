@@ -42,7 +42,7 @@ const chats: Chat[] = [
 
 function status(rows: Chat[]) {
   return {
-    state: "linked",
+    state: { state: "linked" },
     disclosure: "Messages stay on your machine.",
     allowlist: rows.filter((row) => row.allowed).map((row) => row.jid),
     chats: rows,
