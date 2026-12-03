@@ -322,6 +322,30 @@ pub async fn save_chats(
     Ok(())
 }
 
+/// Add or rename one chat without touching the rest of the snapshot.
+///
+/// Unlike `save_chats`, this never deletes: it is how a number is added
+/// before the phone has ever reported it, so there is no full snapshot to
+/// reconcile against. The `ON CONFLICT` makes a repeat add rename instead of
+/// duplicate.
+pub async fn upsert_chat(pool: &PgPool, user_id: Uuid, chat: &ChatSummary) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO whatsapp_chats (user_id, jid, display_name, is_group) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (user_id, jid) DO UPDATE \
+         SET display_name = EXCLUDED.display_name, \
+             is_group = EXCLUDED.is_group, \
+             seen_at = now()",
+    )
+    .bind(user_id)
+    .bind(chat.jid.as_str())
+    .bind(chat.display_name.as_deref())
+    .bind(chat.is_group)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The stored chat snapshot.
 pub async fn chats(pool: &PgPool, user_id: Uuid) -> Result<Vec<StoredChat>, AppError> {
     let rows = sqlx::query_as::<_, (String, Option<String>, bool, Option<DateTime<Utc>>)>(
