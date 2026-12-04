@@ -301,6 +301,7 @@ mod tests {
 
         fn thumbnail<'a>(
             &'a self,
+            _access_token: &'a str,
             _base_url: &'a str,
         ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
             Box::pin(async { Err(PhotosError::Refused("not used".to_owned())) })

@@ -81,6 +81,20 @@ impl Fake {
                 let target = parts.next().unwrap_or("/").to_owned();
                 let path = target.split('?').next().unwrap_or("/").to_owned();
 
+                // Google serves a `baseUrl` only to a request carrying the token
+                // the session was made with; an anonymous one is a 403.
+                let authenticated = head.to_lowercase().contains("authorization: bearer ");
+                if path.starts_with("/preview") && !authenticated {
+                    let body = "missing token";
+                    let answer = format!(
+                        "HTTP/1.1 403 Forbidden\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+
                 let reply = {
                     let mut routes = serving.lock().expect("routes");
                     // Longest matching prefix wins, so `/sessions/s-1` cannot be
@@ -159,11 +173,17 @@ fn session_body(media_items_set: bool) -> String {
     )
 }
 
-/// What every later read answers with: Google leaves `pickerUri` out.
+/// What a later read answers with. Before the pick Google repeats the whole
+/// session; once the pick lands `pickerUri` is dropped, so the client must not
+/// require it.
 fn session_status_body(media_items_set: bool) -> String {
-    format!(
-        r#"{{"id":"s-1","expireTime":"2030-01-01T00:00:00Z","mediaItemsSet":{media_items_set}}}"#
-    )
+    if media_items_set {
+        format!(
+            r#"{{"id":"s-1","expireTime":"2030-01-01T00:00:00Z","mediaItemsSet":{media_items_set}}}"#
+        )
+    } else {
+        session_body(false)
+    }
 }
 
 fn item(id: &str, base_url: &str, caption: Option<&str>) -> String {
@@ -223,11 +243,17 @@ async fn a_pick_round_trip_reads_the_items_and_their_bytes() {
     assert_eq!(items[0].width, 1024);
     assert_eq!(items[1].caption, None);
 
-    let thumbnail = picker.thumbnail(&items[0].base_url).await.expect("bytes");
+    let thumbnail = picker
+        .thumbnail("token", &items[0].base_url)
+        .await
+        .expect("bytes");
     assert_eq!(thumbnail.bytes, b"jpeg-a");
     assert_eq!(thumbnail.content_type, "image/jpeg");
 
-    let thumbnail = picker.thumbnail(&items[1].base_url).await.expect("bytes");
+    let thumbnail = picker
+        .thumbnail("token", &items[1].base_url)
+        .await
+        .expect("bytes");
     assert_eq!(thumbnail.bytes, b"jpeg-b");
 }
 
@@ -272,12 +298,28 @@ async fn a_lapsed_download_url_is_expired() {
 
     let error = fake
         .picker()
-        .thumbnail(&format!("{}/preview/a", fake.origin))
+        .thumbnail("token", &format!("{}/preview/a", fake.origin))
         .await
         .expect_err("a lapsed url cannot be downloaded");
     assert!(
         matches!(error, PhotosError::Expired),
         "a lapsed baseUrl must read as expired, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_dead_token_on_a_preview_is_refused_not_rotated() {
+    let fake = Fake::start().await;
+    fake.reply("GET /preview/a", vec![Reply::status(401)]);
+
+    let error = fake
+        .picker()
+        .thumbnail("stale", &format!("{}/preview/a", fake.origin))
+        .await
+        .expect_err("a dead token cannot download");
+    assert!(
+        matches!(error, PhotosError::Refused(_)),
+        "401 on a preview is a refusal, not a lapsed window, got {error:?}"
     );
 }
 
@@ -289,7 +331,7 @@ async fn an_oversized_preview_is_refused_by_the_cap() {
 
     let error = fake
         .picker()
-        .thumbnail(&format!("{}/preview/a", fake.origin))
+        .thumbnail("token", &format!("{}/preview/a", fake.origin))
         .await
         .expect_err("a preview past the cap must not be stored");
     assert!(

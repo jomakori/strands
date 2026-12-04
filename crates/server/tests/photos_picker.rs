@@ -146,6 +146,7 @@ impl PickerApi for FakePicker {
 
     fn thumbnail<'a>(
         &'a self,
+        _access_token: &'a str,
         base_url: &'a str,
     ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
         Box::pin(async move {

@@ -160,23 +160,31 @@ impl PickerApi for GooglePicker {
 
     fn thumbnail<'a>(
         &'a self,
+        access_token: &'a str,
         base_url: &'a str,
     ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
         Box::pin(async move {
             let response = self
                 .client
                 .get(thumbnail_url(base_url))
+                .bearer_auth(access_token)
                 .send()
                 .await
                 .map_err(|_| PhotosError::Transport("downloading a thumbnail".to_owned()))?;
             let response = match response.status() {
                 StatusCode::OK => response,
-                // The 60-minute window lapsed, or the item is gone: both need a
-                // new session rather than a retry against the same URL.
-                StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND
-                | StatusCode::GONE => return Err(PhotosError::Expired),
+                // A dead token is a refusal, not a lapsed window: rotating the
+                // session would only re-download with the same dead token.
+                StatusCode::UNAUTHORIZED => {
+                    return Err(PhotosError::Refused(
+                        "google rejected the token for this preview".to_owned(),
+                    ));
+                }
+                // With the token attached, a 403 means the signed URL itself
+                // expired; a missing item needs a fresh session too.
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE => {
+                    return Err(PhotosError::Expired);
+                }
                 status => return Err(refused(status, "downloading a thumbnail")),
             };
             if response.content_length().unwrap_or_default() > MAX_THUMBNAIL_BYTES as u64 {
