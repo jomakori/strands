@@ -64,7 +64,7 @@ impl GooglePicker {
         &self,
         access_token: &str,
         session_id: &str,
-    ) -> Result<SessionBody, PhotosError> {
+    ) -> Result<SessionStatusBody, PhotosError> {
         let response = self
             .client
             .get(format!("{}/sessions/{session_id}", self.api_base))
@@ -245,6 +245,12 @@ struct SessionBody {
     picker_uri: String,
     #[serde(rename = "expireTime")]
     expire_time: DateTime<Utc>,
+}
+
+/// `sessions.get` answers with the status alone: Google issues `pickerUri` once,
+/// from create, and leaves it out of every later read.
+#[derive(Debug, Deserialize)]
+struct SessionStatusBody {
     #[serde(default, rename = "mediaItemsSet")]
     media_items_set: bool,
 }
