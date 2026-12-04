@@ -101,8 +101,12 @@ pub trait PickerApi: Send + Sync {
         session_id: &'a str,
     ) -> PickerFuture<'a, Result<Vec<PickedItem>, PhotosError>>;
 
+    /// The preview bytes for a picked item. The download needs the same token
+    /// the session was made with: an unauthenticated request to a `baseUrl` is
+    /// a 403, indistinguishable from a lapsed window.
     fn thumbnail<'a>(
         &'a self,
+        access_token: &'a str,
         base_url: &'a str,
     ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>>;
 }
@@ -138,6 +142,7 @@ impl PickerApi for UnconfiguredPicker {
 
     fn thumbnail<'a>(
         &'a self,
+        _access_token: &'a str,
         _base_url: &'a str,
     ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
         Box::pin(async { Err(unconfigured()) })

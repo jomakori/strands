@@ -251,7 +251,7 @@ pub async fn poll_session(
         }));
     }
 
-    match import_items(&state, user.id, &items, row.collection_id).await? {
+    match import_items(&state, user.id, &token, &items, row.collection_id).await? {
         Import::Written {
             created,
             skipped,
@@ -316,6 +316,7 @@ enum Import {
 async fn import_items(
     state: &AppState,
     user_id: Uuid,
+    token: &str,
     items: &[PickedItem],
     collection_id: Option<Uuid>,
 ) -> Result<Import, AppError> {
@@ -344,7 +345,7 @@ async fn import_items(
             return Ok(Import::Expired { created, skipped });
         }
 
-        let thumbnail = match state.photos.thumbnail(&item.base_url).await {
+        let thumbnail = match state.photos.thumbnail(token, &item.base_url).await {
             Ok(thumbnail) => thumbnail,
             Err(PhotosError::Expired) => return Ok(Import::Expired { created, skipped }),
             // A video still has a baseUrl but no still image at the preview
