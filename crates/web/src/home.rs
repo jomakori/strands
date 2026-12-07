@@ -22,7 +22,7 @@ use crate::api::{self, ApiError};
 use crate::compose::{NewStrandFab, NewStrandSheet};
 use crate::constellation::ConstellationGraph;
 use crate::data::{self, Category, Tag};
-use crate::keys::Shortcuts;
+use crate::keys::{self, Shortcuts};
 use crate::nav::TopRow;
 use crate::pull::{self, Drag, Pull};
 use crate::routes::Route;
@@ -450,12 +450,28 @@ fn ViewSelector() -> Element {
             id: "viewSel",
             role: "radiogroup",
             "aria-label": "View",
+            onkeydown: move |event| {
+                let next = match event.key().to_string().as_str() {
+                    "ArrowRight" | "ArrowDown" => Some(View::Constellation),
+                    "ArrowLeft" | "ArrowUp" => Some(View::Cards),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    event.prevent_default();
+                    view.choose(next);
+                    keys::focus(match next {
+                        View::Cards => "#viewSel [data-view='cards']",
+                        View::Constellation => "#viewSel [data-view='const']",
+                    });
+                }
+            },
             button {
                 r#type: "button",
                 role: "radio",
                 "aria-checked": current() == View::Cards,
                 "data-view": "cards",
                 title: "Card view",
+                tabindex: if current() == View::Cards { "0" } else { "-1" },
                 onclick: move |_| view.choose(View::Cards),
                 svg {
                     width: "18",
@@ -479,6 +495,7 @@ fn ViewSelector() -> Element {
                 "aria-checked": current() == View::Constellation,
                 "data-view": "const",
                 title: "Constellation view (V)",
+                tabindex: if current() == View::Constellation { "0" } else { "-1" },
                 onclick: move |_| view.choose(View::Constellation),
                 svg {
                     width: "18",
