@@ -24,9 +24,14 @@ const ITEMS: [(&str, &str); 4] = [
 
 #[component]
 pub fn AccountMenu() -> Element {
-    let mut open = use_signal(|| false);
-    let mut note = use_signal(|| None::<String>);
     let shortcuts = use_context::<Shortcuts>();
+    // The shell holds the flag because an open menu is a keyboard overlay: the keymap has
+    // to know about it.
+    let mut open = shortcuts.account_open;
+    // The flag lives in the shell, which outlives this component: a stale `true` would
+    // keep the next screen inside the menu overlay.
+    use_drop(move || open.set(false));
+    let mut note = use_signal(|| None::<String>);
     let session = use_context::<Signal<Session>>();
     let navigator = use_navigator();
 
@@ -48,6 +53,29 @@ pub fn AccountMenu() -> Element {
 
     rsx! {
         div { class: "acct",
+            // Keys belong to the menu while it is up: focus can still be on the orb for a
+            // frame, and the page behind must not act on `v` or `/` in the meantime.
+            onkeydown: move |event| {
+                if !open() {
+                    return;
+                }
+                match event.key().to_string().as_str() {
+                    "ArrowDown" => {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        step(1);
+                    }
+                    "ArrowUp" => {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        step(-1);
+                    }
+                    // Tab leaves the menu the way it leaves any menu: focus moves on and
+                    // the menu closes behind it.
+                    "Tab" => open.set(false),
+                    _ => {}
+                }
+            },
             button {
                 class: "acct-orb",
                 id: "acctBtn",
@@ -55,6 +83,7 @@ pub fn AccountMenu() -> Element {
                 "aria-haspopup": "menu",
                 "aria-expanded": if open() { "true" } else { "false" },
                 "aria-label": "Account menu",
+                "aria-controls": "acctMenu",
                 title: "Account",
                 onclick: move |_| open.toggle(),
                 OrbGlyph {}
@@ -65,27 +94,6 @@ pub fn AccountMenu() -> Element {
                     id: "acctMenu",
                     role: "menu",
                     "aria-label": "Account",
-                    onkeydown: move |event| {
-                        match event.key().to_string().as_str() {
-                            "Escape" => {
-                                event.prevent_default();
-                                event.stop_propagation();
-                                open.set(false);
-                                focus("#acctBtn");
-                            }
-                            "ArrowDown" => {
-                                event.prevent_default();
-                                event.stop_propagation();
-                                step(1);
-                            }
-                            "ArrowUp" => {
-                                event.prevent_default();
-                                event.stop_propagation();
-                                step(-1);
-                            }
-                            _ => {}
-                        }
-                    },
                     Link {
                         class: "menu-head",
                         role: "menuitem",
@@ -209,15 +217,9 @@ fn use_dismiss(open: Signal<bool>) {
         let mut held = slot.borrow_mut();
         match (shown, held.is_some()) {
             (true, false) => *held = install(open),
-            (false, true) => {
-                if let Some(dismiss) = held.as_mut() {
-                    let _ = dismiss.document.remove_event_listener_with_callback(
-                        "pointerdown",
-                        dismiss.listener.as_ref().unchecked_ref(),
-                    );
-                }
-                *held = None;
-            }
+            // Dropping the holder unregisters the listener; see `Drop` below, which also
+            // covers a component torn down while the menu was never closed.
+            (false, true) => *held = None,
             _ => {}
         }
     });
@@ -226,6 +228,15 @@ fn use_dismiss(open: Signal<bool>) {
 struct Dismiss {
     document: Document,
     listener: Closure<dyn FnMut(PointerEvent)>,
+}
+
+impl Drop for Dismiss {
+    fn drop(&mut self) {
+        let _ = self.document.remove_event_listener_with_callback(
+            "pointerdown",
+            self.listener.as_ref().unchecked_ref(),
+        );
+    }
 }
 
 fn install(open: Signal<bool>) -> Option<Dismiss> {

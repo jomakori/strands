@@ -297,6 +297,58 @@ test.describe("header: view selector and account menu", () => {
     expect(new URL(page.url()).pathname).toBe("/constellation");
   });
 
+  test("an open menu keeps the page's shortcuts to itself", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.locator("#grid [data-tag-id]").first()).toBeVisible();
+    await page.locator("#acctBtn").click();
+    await expect(page.locator("#acctMenu")).toBeVisible();
+
+    // Both keys would otherwise act on the grid behind the menu.
+    await page.keyboard.press("v");
+    await page.keyboard.press("/");
+    await expect(page.locator("#constellation-view")).toHaveCount(0);
+    await expect(page.locator("#search-sheet")).toHaveCount(0);
+    await expect(page.locator("#acctMenu")).toBeVisible();
+    expect(await page.evaluate(() => localStorage.getItem("strands:view"))).toBeNull();
+
+    // Tab is the one key that leaves: the focus moves on and the menu closes behind it.
+    await page.keyboard.press("Tab");
+    await expect(page.locator("#acctMenu")).toHaveCount(0);
+    await expect(page.locator("#acctBtn")).toHaveAttribute("aria-expanded", "false");
+  });
+
+  test("leaving the page while the menu is open leaves nothing behind", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+
+    await page.goto("/");
+    await page.locator("#acctBtn").click();
+    await expect(page.locator("#acctMenu")).toBeVisible();
+
+    // The header unmounts with the menu still open; a listener left registered over a
+    // dropped closure throws on the very next press.
+    await page.locator(".brand").click();
+    await expect(page.locator("#acctMenu")).toHaveCount(0);
+    await page.mouse.click(8, 300);
+    await page.keyboard.press("Escape");
+    expect(errors).toEqual([]);
+  });
+
+  test("toggling away from the deep link stops claiming to be on it", async ({ page }) => {
+    await page.goto("/constellation");
+    await expect(page.locator("#constellation-view")).toBeVisible();
+
+    await page.keyboard.press("v");
+    await expect(page.locator("#grid [data-tag-id]").first()).toBeVisible();
+    await expect(page.locator("#constellation-view")).toHaveCount(0);
+    expect(new URL(page.url()).pathname).toBe("/");
+
+    // And back again: the selector is the only route to the graph from here.
+    await page.keyboard.press("v");
+    await expect(page.locator("#constellation-view")).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe("/");
+  });
+
   test("a stored value the app does not know falls back to the grid", async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem("strands:view", "sideways"));
     await page.goto("/");

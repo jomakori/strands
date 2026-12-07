@@ -35,6 +35,8 @@ pub enum Overlay {
     Search,
     Help,
     Compose,
+    /// The account menu is up; it owns the keys until it closes.
+    Account,
 }
 
 /// The keys the map names, parsed from `KeyboardEvent.key`.
@@ -130,6 +132,7 @@ pub enum Action {
     ToggleHistory,
     OpenSettings,
     CloseCompose,
+    CloseAccount,
     ToggleView,
 }
 
@@ -380,6 +383,11 @@ pub const BINDINGS: &[Binding] = &[
 /// Overlays own their keys, plain letters are ignored while a field has focus, and
 /// holding Control, Command or Alt turns every plain binding off.
 pub fn resolve(press: KeyPress, screen: Screen, overlay: Option<Overlay>) -> Option<Action> {
+    // A menu owns the keys while it is open: Escape closes it and nothing else is
+    // offered to the page behind it.
+    if overlay == Some(Overlay::Account) {
+        return (press.key == Key::Escape && press.plain_press()).then_some(Action::CloseAccount);
+    }
     BINDINGS.iter().find_map(|binding| {
         let key = binding.key?;
         let action = binding.action?;
@@ -425,6 +433,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_open_menu_swallows_every_key_but_escape() {
+        let menu = Some(Overlay::Account);
+        for screen in [Screen::Home, Screen::Settings, Screen::TagDetail] {
+            // No shortcut may reach the page behind an open menu.
+            for key in [Key::V, Key::Slash, Key::C, Key::Question, Key::Tab] {
+                assert_eq!(resolve(KeyPress::plain(key), screen, menu), None, "{key:?}");
+            }
+            assert_eq!(
+                resolve(KeyPress::plain(Key::Escape), screen, menu),
+                Some(Action::CloseAccount)
+            );
+            // A chord is not a way around it either.
+            assert_eq!(
+                resolve(with(Key::K, true, false, false), screen, menu),
+                None
+            );
+        }
+    }
     #[test]
     fn comma_opens_settings_but_not_from_a_field() {
         assert_eq!(

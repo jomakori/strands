@@ -207,9 +207,11 @@ test.describe("retry affordance", () => {
     await page.goto("/");
     await expect(page.locator("#viewSel")).toBeVisible();
     await page.locator('#viewSel button[data-view="const"]').click();
-    await expect(page).toHaveURL(/\/$/);
+    await expect(page.locator("#constellation-view")).toBeVisible();
 
-    const button = await retryControl(page);
+    // Scoped to the graph's own notice: the grid's failure banner is on the same page and
+    // would otherwise satisfy this test even if the view never switched.
+    const button = await retryControl(page, "#constellation-view .load-error");
     const before = calls.length;
     expect(before).toBeGreaterThan(0);
 

@@ -23,6 +23,8 @@ pub struct Shortcuts {
     pub help_open: Signal<bool>,
     /// The new-strand sheet is up.
     pub compose_open: Signal<bool>,
+    /// The account menu is up; it owns the keys while it is.
+    pub account_open: Signal<bool>,
 }
 
 impl Shortcuts {
@@ -34,6 +36,7 @@ impl Shortcuts {
             search_open: Signal::new(false),
             help_open: Signal::new(false),
             compose_open: Signal::new(false),
+            account_open: Signal::new(false),
         }
     }
 
@@ -74,12 +77,18 @@ impl Shortcuts {
 pub fn use_listener(shortcuts: Shortcuts) {
     use_hook(move || {
         let listener = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
-            if let Some(action) = translate(&event, shortcuts) {
-                // Claimed keys do not also reach the browser: no quick-find on `'/'`, no
-                // scroll on `Tab`, no back-navigation on `Esc`.
-                event.prevent_default();
-                let mut state = shortcuts;
-                state.pending.set(Some(action));
+            match translate(&event, shortcuts) {
+                Some(action) => {
+                    // Claimed keys do not also reach the browser: no quick-find on `'/'`,
+                    // no scroll on `Tab`, no back-navigation on `Esc`.
+                    event.prevent_default();
+                    let mut state = shortcuts;
+                    state.pending.set(Some(action));
+                }
+                // An open menu swallows the press even when it asks for nothing, so no
+                // shortcut leaks to the page behind it.
+                None if (shortcuts.account_open)() => event.prevent_default(),
+                None => {}
             }
         });
 
@@ -110,6 +119,8 @@ fn translate(event: &KeyboardEvent, shortcuts: Shortcuts) -> Option<Action> {
         Some(Overlay::Search)
     } else if (shortcuts.compose_open)() {
         Some(Overlay::Compose)
+    } else if (shortcuts.account_open)() {
+        Some(Overlay::Account)
     } else {
         None
     };

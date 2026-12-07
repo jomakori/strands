@@ -93,7 +93,9 @@ fn stroke_opacity(score: u8) -> f64 {
 #[component]
 pub fn Constellation() -> Element {
     let view = use_context::<ViewChoice>();
-    use_hook(move || view.choose(View::Constellation));
+    // A deep link is a request, not a render-time write: the choice is applied once the
+    // component is mounted.
+    use_effect(move || view.choose(View::Constellation));
     rsx! {
         HomeView {}
     }
