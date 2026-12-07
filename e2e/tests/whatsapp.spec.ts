@@ -67,7 +67,7 @@ const FAILED = {
 /** Settings is reached the way a user reaches it: the `,` binding, after signing in. */
 async function openSettings(page: Page) {
   await page.goto("/");
-  await expect(page.locator("#account-link")).toBeVisible();
+  await expect(page.locator("#acctBtn")).toBeVisible();
   await page.keyboard.press(",");
   await expect(page).toHaveURL(/\/settings$/);
 }

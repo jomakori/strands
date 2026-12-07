@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 use strands_keymap::Action;
 
+use crate::account_menu::AccountMenu;
 use crate::keys::Shortcuts;
 use crate::routes::Route;
 
@@ -66,6 +67,7 @@ pub fn TopRow() -> Element {
                         circle { cx: "12", cy: "12", r: "3" }
                     }
                 }
+                AccountMenu {}
                 button {
                     class: "icon-btn help-btn",
                     r#type: "button",

@@ -45,7 +45,7 @@ async function withSession(
 const BEHIND_THE_GATE = [
   "#grid",
   "#feed-count",
-  "#account-link",
+  "#acctBtn",
   "#viewSel",
   "#settings-title",
   ".fchip",
@@ -184,7 +184,8 @@ test.describe("sign-in gate", () => {
       }),
     );
 
-    await page.locator("#account-link").click();
+    await page.locator("#acctBtn").click();
+    await page.locator("#acctMenu .menu-head").click();
     await expect(page).toHaveURL(/\/account$/);
 
     // The screen the visitor asked for is replaced by the gate, with the deep link intact.

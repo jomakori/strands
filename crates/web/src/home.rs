@@ -193,11 +193,6 @@ pub fn HomeView() -> Element {
                             },
                         }
                     }
-                    footer { class: "feed-foot",
-                        Link { class: "back-link", id: "account-link", to: Route::Account {},
-                            "Account"
-                        }
-                    }
                 }
             }
             // The one create affordance: a `+` over the feed and the sheet it opens. Both sit

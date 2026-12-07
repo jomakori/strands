@@ -35,7 +35,8 @@ test.describe("account", () => {
 
     // Client-side navigation: the static bundle server has no `/account` file.
     await page.goto("/");
-    await page.locator("#account-link").click();
+    await page.locator("#acctBtn").click();
+    await page.locator("#acctMenu .menu-head").click();
     await expect(page).toHaveURL(/\/account$/);
 
     await expect(page.locator("#account-title")).toHaveText("Account");
