@@ -67,6 +67,7 @@ pub fn Shell() -> Element {
     // the panel stranded, and the keyboard's door clears whatever the last drag left behind.
     let pull = use_context_provider(Pull::new);
     let navigator = use_navigator();
+    let view_choice = use_context::<crate::view::ViewChoice>();
 
     keys::use_listener(shortcuts);
 
@@ -93,6 +94,8 @@ pub fn Shell() -> Element {
             Action::OpenSettings => {
                 navigator.push(Route::Settings {});
             }
+            // The view choice is not a route: the feed re-renders in place (T36).
+            Action::ToggleView => view_choice.toggle(),
             // Back replaces rather than pushes, so `Esc` out of a tag does not pile up
             // history entries the user then has to walk back through.
             Action::Back => {

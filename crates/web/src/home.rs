@@ -20,12 +20,14 @@ use uuid::Uuid;
 
 use crate::api::{self, ApiError};
 use crate::compose::{NewStrandFab, NewStrandSheet};
+use crate::constellation::ConstellationGraph;
 use crate::data::{self, Category, Tag};
 use crate::keys::Shortcuts;
 use crate::nav::TopRow;
 use crate::pull::{self, Drag, Pull};
 use crate::routes::Route;
 use crate::state::{self, EmptyNotice, RetryNotice, Skeleton};
+use crate::view::{View, ViewChoice};
 
 /// The grid every surface reads: the app provides it once, capture mutates it, home renders it.
 #[derive(Clone, Copy)]
@@ -122,6 +124,7 @@ pub fn HomeView() -> Element {
     // way a toast does (T31).
     let announce = use_signal(String::new);
     let shortcuts = use_context::<Shortcuts>();
+    let view = use_context::<ViewChoice>().0;
 
     rsx! {
         div { class: "app has-fab",
@@ -138,55 +141,59 @@ pub fn HomeView() -> Element {
                                 Chip { key: "{category.key()}", category, active }
                             }
                         }
-                        p { class: "sub", id: "feed-count", "aria-live": "polite",
-                            // The header counts the rows in hand, so it equals what the server
-                            // listed — including zero. Until the read answers there are no rows
-                            // to count, and the line stays silent rather than printing a number
-                            // it would have to take back.
-                            if loaded {
-                                "{tags_label} · {threads_label}"
+                        div { class: "head-line",
+                            p { class: "sub", id: "feed-count", "aria-live": "polite",
+                                // The header counts the rows in hand, so it equals what the server
+                                // listed — including zero. Until the read answers there are no rows
+                                // to count, and the line stays silent rather than printing a number
+                                // it would have to take back.
+                                if loaded {
+                                    "{tags_label} · {threads_label}"
+                                }
                             }
+                            ViewSelector {}
                         }
                     }
-                    match phase() {
-                        Phase::Loading => rsx! {
-                            Skeleton { lines: 6, label: "Reading your tags".to_string() }
-                        },
-                        Phase::Failed(message) => rsx! {
-                            RetryNotice {
-                                message,
-                                onretry: move |_| retry(grid, load),
-                            }
-                        },
-                        Phase::Ready => rsx! {
-                            if shown.is_empty() {
-                                if first_run {
-                                    // Nothing anywhere: capture has no tag to land in yet, so
-                                    // the way forward is a connector, not a blank capture form.
-                                    FirstRunNotice {}
-                                } else {
-                                    // Tags exist; the active chips just exclude all of them.
-                                    // Capture still lands somewhere, so this stays the plain
-                                    // notice with the capture hint.
-                                    EmptyNotice {
-                                        title: "Nothing in these categories".to_string(),
-                                        hint: "Capture a note and it lands in a tag here.".to_string(),
+                    if view() == View::Constellation {
+                        ConstellationGraph {}
+                    } else {
+                        match phase() {
+                            Phase::Loading => rsx! {
+                                Skeleton { lines: 6, label: "Reading your tags".to_string() }
+                            },
+                            Phase::Failed(message) => rsx! {
+                                RetryNotice {
+                                    message,
+                                    onretry: move |_| retry(grid, load),
+                                }
+                            },
+                            Phase::Ready => rsx! {
+                                if shown.is_empty() {
+                                    if first_run {
+                                        // Nothing anywhere: capture has no tag to land in yet, so
+                                        // the way forward is a connector, not a blank capture form.
+                                        FirstRunNotice {}
+                                    } else {
+                                        // Tags exist; the active chips just exclude all of them.
+                                        // Capture still lands somewhere, so this stays the plain
+                                        // notice with the capture hint.
+                                        EmptyNotice {
+                                            title: "Nothing in these categories".to_string(),
+                                            hint: "Capture a note and it lands in a tag here.".to_string(),
+                                        }
                                     }
                                 }
-                            }
-                            ul { class: "grid", id: "grid",
-                                for tag in shown.iter() {
-                                    li { class: "grid-item", key: "{tag.id}",
-                                        TagCard { tag: tag.clone() }
+                                ul { class: "grid", id: "grid",
+                                    for tag in shown.iter() {
+                                        li { class: "grid-item", key: "{tag.id}",
+                                            TagCard { tag: tag.clone() }
+                                        }
                                     }
                                 }
-                            }
-                        },
+                            },
+                        }
                     }
                     footer { class: "feed-foot",
-                        Link { class: "back-link", id: "constellation-link", to: Route::Constellation {},
-                            "Constellation"
-                        }
                         Link { class: "back-link", id: "account-link", to: Route::Account {},
                             "Account"
                         }
@@ -434,4 +441,68 @@ fn coarse_pointer() -> bool {
     web_sys::window()
         .and_then(|window| window.match_media("(pointer: coarse)").ok().flatten())
         .is_some_and(|query| query.matches())
+}
+
+/// The Cards / Constellation switch (T36): it changes what fills the feed, never the URL.
+#[component]
+fn ViewSelector() -> Element {
+    let view = use_context::<ViewChoice>();
+    let current = view.0;
+
+    rsx! {
+        div {
+            class: "vsel",
+            id: "viewSel",
+            role: "radiogroup",
+            "aria-label": "View",
+            button {
+                r#type: "button",
+                role: "radio",
+                "aria-checked": current() == View::Cards,
+                "data-view": "cards",
+                title: "Card view",
+                onclick: move |_| view.choose(View::Cards),
+                svg {
+                    width: "18",
+                    height: "18",
+                    view_box: "0 0 24 24",
+                    fill: "none",
+                    stroke: "currentColor",
+                    stroke_width: "1.8",
+                    stroke_linecap: "round",
+                    "aria-hidden": "true",
+                    rect { x: "3.5", y: "3.5", width: "7", height: "7", rx: "1.5" }
+                    rect { x: "13.5", y: "3.5", width: "7", height: "7", rx: "1.5" }
+                    rect { x: "3.5", y: "13.5", width: "7", height: "7", rx: "1.5" }
+                    rect { x: "13.5", y: "13.5", width: "7", height: "7", rx: "1.5" }
+                }
+                span { class: "vl", "Cards" }
+            }
+            button {
+                r#type: "button",
+                role: "radio",
+                "aria-checked": current() == View::Constellation,
+                "data-view": "const",
+                title: "Constellation view (V)",
+                onclick: move |_| view.choose(View::Constellation),
+                svg {
+                    width: "18",
+                    height: "18",
+                    view_box: "0 0 24 24",
+                    fill: "none",
+                    stroke: "currentColor",
+                    stroke_width: "1.8",
+                    stroke_linecap: "round",
+                    "aria-hidden": "true",
+                    line { x1: "8.2", y1: "6.6", x2: "15.8", y2: "6.2" }
+                    line { x1: "7.7", y1: "8.9", x2: "11.2", y2: "15.8" }
+                    line { x1: "16.4", y1: "8.3", x2: "13.8", y2: "15.7" }
+                    circle { cx: "6", cy: "7", r: "2.4" }
+                    circle { cx: "18", cy: "6", r: "2.4" }
+                    circle { cx: "12.5", cy: "18", r: "2.4" }
+                }
+                span { class: "vl", "Constellation" }
+            }
+        }
+    }
 }

@@ -23,6 +23,7 @@ mod session;
 mod settings;
 mod signin;
 mod state;
+mod view;
 mod whatsapp_pick;
 
 use dioxus::prelude::*;
@@ -55,6 +56,9 @@ fn App() -> Element {
     use_context_provider(|| Grid(grid));
     let load = home::install(grid);
     use_context_provider(|| load);
+
+    // The choice sits above the router so the deep link, selector and `V` share it (T36).
+    use_context_provider(view::ViewChoice::new);
 
     let mut session = use_signal(|| Session::Probing);
     // `api` reports a refused call through this handle, which is how an in-app 401 gets the

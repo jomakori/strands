@@ -204,9 +204,9 @@ test.describe("retry affordance", () => {
     const calls = await failing(page, "**/api/v1/tags");
 
     await page.goto("/");
-    await expect(page.locator("#constellation-link")).toBeVisible();
-    await page.locator("#constellation-link").click();
-    await expect(page).toHaveURL(/\/constellation$/);
+    await expect(page.locator("#viewSel")).toBeVisible();
+    await page.locator('#viewSel button[data-view="const"]').click();
+    await expect(page).toHaveURL(/\/$/);
 
     const button = await retryControl(page);
     const before = calls.length;

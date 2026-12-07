@@ -349,6 +349,56 @@ button {
   padding: 2px 0 20px;
 }
 
+/* ---------- view selector (T36) ---------- */
+
+.head-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vsel {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: color-mix(in oklch, var(--fg) 4%, transparent);
+}
+
+.vsel button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 160ms var(--ease),
+    color 160ms var(--ease);
+}
+
+.vsel button:hover {
+  color: var(--fg);
+}
+
+.vsel button[aria-checked="true"] {
+  background: color-mix(in oklch, var(--fg) 12%, transparent);
+  color: var(--fg);
+}
+
+.vsel svg {
+  flex: none;
+}
+
 .filter-row {
   display: flex;
   flex-wrap: wrap;
@@ -1560,6 +1610,12 @@ button {
   padding: 18px 14px 40px;
   max-width: 720px;
   margin: 0 auto;
+}
+
+/* In place of the grid the graph owns no page padding: the feed already has it (T36). */
+.constellation.constellation-inline {
+  padding: 0 0 32px;
+  max-width: none;
 }
 
 .constellation-head h1 {

@@ -22,6 +22,8 @@ impl Screen {
             "" | "/index.html" => Screen::Home,
             "/capture" => Screen::Capture,
             "/settings" => Screen::Settings,
+            // The deep link renders the feed with the constellation chosen, so it is home (T36).
+            "/constellation" => Screen::Home,
             _ => Screen::TagDetail,
         }
     }
@@ -49,6 +51,7 @@ pub enum Key {
     D,
     H,
     K,
+    V,
     X,
 }
 
@@ -68,6 +71,7 @@ impl Key {
                 "d" => Some(Key::D),
                 "h" => Some(Key::H),
                 "k" => Some(Key::K),
+                "v" => Some(Key::V),
                 "x" => Some(Key::X),
                 _ => None,
             },
@@ -126,6 +130,7 @@ pub enum Action {
     ToggleHistory,
     OpenSettings,
     CloseCompose,
+    ToggleView,
 }
 
 /// Where a binding applies.
@@ -217,6 +222,16 @@ pub const BINDINGS: &[Binding] = &[
         key: Some(Key::Enter),
         chord: false,
         action: None,
+    },
+    Binding {
+        keys: "V",
+        label: "Switch between cards and the constellation",
+        touch: "Tap Cards / Constellation",
+        section: Section::Moving,
+        scope: Scope::Screen(Screen::Home),
+        key: Some(Key::V),
+        chord: false,
+        action: Some(Action::ToggleView),
     },
     Binding {
         keys: "Esc",
@@ -535,6 +550,27 @@ mod tests {
         );
         assert_eq!(
             resolve(KeyPress::plain(Key::Escape), Screen::Home, None),
+            None
+        );
+    }
+
+    #[test]
+    fn v_switches_the_feed_view_only_on_the_feed() {
+        assert_eq!(
+            resolve(KeyPress::plain(Key::V), Screen::Home, None),
+            Some(Action::ToggleView)
+        );
+        // The deep link is the feed, so the key still toggles there (T36).
+        assert_eq!(
+            resolve(
+                KeyPress::plain(Key::V),
+                Screen::from_path("/constellation"),
+                None
+            ),
+            Some(Action::ToggleView)
+        );
+        assert_eq!(
+            resolve(KeyPress::plain(Key::V), Screen::TagDetail, None),
             None
         );
     }

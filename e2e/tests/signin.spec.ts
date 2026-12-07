@@ -46,7 +46,7 @@ const BEHIND_THE_GATE = [
   "#grid",
   "#feed-count",
   "#account-link",
-  "#constellation-link",
+  "#viewSel",
   "#settings-title",
   ".fchip",
 ];
