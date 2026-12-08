@@ -104,7 +104,7 @@ button {
 
 .top-row {
   display: grid;
-  grid-template-columns: 48px minmax(0, 1fr) 48px;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   width: 100%;
@@ -197,6 +197,132 @@ button {
 
 .help-btn {
   display: none;
+}
+
+/* ---------- account orb and menu (T36) ---------- */
+
+.acct {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.acct-orb {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--fg);
+  background:
+    radial-gradient(120% 120% at 30% 15%, color-mix(in oklch, var(--accent) 34%, transparent), transparent 72%),
+    color-mix(in oklch, var(--fg) 6%, transparent);
+  border: 1px solid var(--border);
+  transition:
+    border-color 0.15s var(--ease),
+    box-shadow 0.2s var(--ease);
+}
+
+.acct-orb:hover,
+.acct-orb[aria-expanded="true"] {
+  border-color: color-mix(in oklch, var(--accent) 60%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--accent) 16%, transparent);
+}
+
+.menu {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 244px;
+  padding: 8px;
+  border-radius: 18px;
+  background: color-mix(in oklch, var(--bg) 88%, var(--fg) 6%);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 24px 56px rgb(0 0 0 / 46%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.menu-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 10px;
+  border-bottom: 1px solid var(--border);
+  border-radius: 12px 12px 0 0;
+  color: inherit;
+}
+
+.menu-head:hover,
+.menu-head:focus-visible {
+  background: color-mix(in oklch, var(--fg) 8%, transparent);
+}
+
+.orb-glyph {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--accent);
+  background: color-mix(in oklch, var(--accent) 20%, transparent);
+}
+
+.menu-who {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.menu-who strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.menu-id {
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mi {
+  display: block;
+  width: 100%;
+  padding: 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--fg);
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.mi:hover,
+.mi:focus-visible {
+  background: color-mix(in oklch, var(--fg) 10%, transparent);
+  outline: none;
+}
+
+.mi.danger {
+  color: var(--danger);
+}
+
+.menu-note {
+  margin: 6px 10px 4px;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .top-row.screen-head {
@@ -347,6 +473,56 @@ button {
 
 .feed-head {
   padding: 2px 0 20px;
+}
+
+/* ---------- view selector (T36) ---------- */
+
+.head-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vsel {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: color-mix(in oklch, var(--fg) 4%, transparent);
+}
+
+.vsel button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 160ms var(--ease),
+    color 160ms var(--ease);
+}
+
+.vsel button:hover {
+  color: var(--fg);
+}
+
+.vsel button[aria-checked="true"] {
+  background: color-mix(in oklch, var(--fg) 12%, transparent);
+  color: var(--fg);
+}
+
+.vsel svg {
+  flex: none;
 }
 
 .filter-row {
@@ -1458,12 +1634,6 @@ button {
 
 /* ---------- account (T17) ---------- */
 
-.feed-foot {
-  padding: 24px 0 8px;
-  border-top: 1px solid var(--border);
-  margin-top: 20px;
-}
-
 .account-identity {
   display: grid;
   grid-template-columns: max-content 1fr;
@@ -1560,6 +1730,12 @@ button {
   padding: 18px 14px 40px;
   max-width: 720px;
   margin: 0 auto;
+}
+
+/* In place of the grid the graph owns no page padding: the feed already has it (T36). */
+.constellation.constellation-inline {
+  padding: 0 0 32px;
+  max-width: none;
 }
 
 .constellation-head h1 {

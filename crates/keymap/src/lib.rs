@@ -22,6 +22,8 @@ impl Screen {
             "" | "/index.html" => Screen::Home,
             "/capture" => Screen::Capture,
             "/settings" => Screen::Settings,
+            // The deep link renders the feed with the constellation chosen, so it is home (T36).
+            "/constellation" => Screen::Home,
             _ => Screen::TagDetail,
         }
     }
@@ -33,6 +35,8 @@ pub enum Overlay {
     Search,
     Help,
     Compose,
+    /// The account menu is up; it owns the keys until it closes.
+    Account,
 }
 
 /// The keys the map names, parsed from `KeyboardEvent.key`.
@@ -49,6 +53,7 @@ pub enum Key {
     D,
     H,
     K,
+    V,
     X,
 }
 
@@ -68,6 +73,7 @@ impl Key {
                 "d" => Some(Key::D),
                 "h" => Some(Key::H),
                 "k" => Some(Key::K),
+                "v" => Some(Key::V),
                 "x" => Some(Key::X),
                 _ => None,
             },
@@ -126,6 +132,8 @@ pub enum Action {
     ToggleHistory,
     OpenSettings,
     CloseCompose,
+    CloseAccount,
+    ToggleView,
 }
 
 /// Where a binding applies.
@@ -217,6 +225,16 @@ pub const BINDINGS: &[Binding] = &[
         key: Some(Key::Enter),
         chord: false,
         action: None,
+    },
+    Binding {
+        keys: "V",
+        label: "Switch between cards and the constellation",
+        touch: "Tap Cards / Constellation",
+        section: Section::Moving,
+        scope: Scope::Screen(Screen::Home),
+        key: Some(Key::V),
+        chord: false,
+        action: Some(Action::ToggleView),
     },
     Binding {
         keys: "Esc",
@@ -365,6 +383,11 @@ pub const BINDINGS: &[Binding] = &[
 /// Overlays own their keys, plain letters are ignored while a field has focus, and
 /// holding Control, Command or Alt turns every plain binding off.
 pub fn resolve(press: KeyPress, screen: Screen, overlay: Option<Overlay>) -> Option<Action> {
+    // A menu owns the keys while it is open: Escape closes it and nothing else is
+    // offered to the page behind it.
+    if overlay == Some(Overlay::Account) {
+        return (press.key == Key::Escape && press.plain_press()).then_some(Action::CloseAccount);
+    }
     BINDINGS.iter().find_map(|binding| {
         let key = binding.key?;
         let action = binding.action?;
@@ -410,6 +433,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_open_menu_swallows_every_key_but_escape() {
+        let menu = Some(Overlay::Account);
+        for screen in [Screen::Home, Screen::Settings, Screen::TagDetail] {
+            // No shortcut may reach the page behind an open menu.
+            for key in [Key::V, Key::Slash, Key::C, Key::Question, Key::Tab] {
+                assert_eq!(resolve(KeyPress::plain(key), screen, menu), None, "{key:?}");
+            }
+            assert_eq!(
+                resolve(KeyPress::plain(Key::Escape), screen, menu),
+                Some(Action::CloseAccount)
+            );
+            // A chord is not a way around it either.
+            assert_eq!(
+                resolve(with(Key::K, true, false, false), screen, menu),
+                None
+            );
+        }
+    }
     #[test]
     fn comma_opens_settings_but_not_from_a_field() {
         assert_eq!(
@@ -535,6 +577,27 @@ mod tests {
         );
         assert_eq!(
             resolve(KeyPress::plain(Key::Escape), Screen::Home, None),
+            None
+        );
+    }
+
+    #[test]
+    fn v_switches_the_feed_view_only_on_the_feed() {
+        assert_eq!(
+            resolve(KeyPress::plain(Key::V), Screen::Home, None),
+            Some(Action::ToggleView)
+        );
+        // The deep link is the feed, so the key still toggles there (T36).
+        assert_eq!(
+            resolve(
+                KeyPress::plain(Key::V),
+                Screen::from_path("/constellation"),
+                None
+            ),
+            Some(Action::ToggleView)
+        );
+        assert_eq!(
+            resolve(KeyPress::plain(Key::V), Screen::TagDetail, None),
             None
         );
     }

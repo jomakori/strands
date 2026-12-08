@@ -67,6 +67,7 @@ pub fn Shell() -> Element {
     // the panel stranded, and the keyboard's door clears whatever the last drag left behind.
     let pull = use_context_provider(Pull::new);
     let navigator = use_navigator();
+    let view_choice = use_context::<crate::view::ViewChoice>();
 
     keys::use_listener(shortcuts);
 
@@ -86,12 +87,28 @@ pub fn Shell() -> Element {
             Action::CloseSearch => state.search_open.set(false),
             Action::OpenHelp => state.help_open.set(true),
             Action::CloseHelp => state.help_open.set(false),
+            // Escape out of the menu puts focus back on the orb it came from.
+            Action::CloseAccount => {
+                state.account_open.set(false);
+                crate::keys::focus("#acctBtn");
+            }
             Action::CloseCompose => state.compose_open.set(false),
             Action::OpenCapture => {
                 navigator.push(Route::Capture {});
             }
             Action::OpenSettings => {
                 navigator.push(Route::Settings {});
+            }
+            // The view choice is not a route: the feed re-renders in place (T36).
+            Action::ToggleView => {
+                view_choice.toggle();
+                // `/constellation` is a URL for one view; leaving that view from there must
+                // not leave the address bar claiming otherwise.
+                if matches!(use_route::<Route>(), Route::Constellation {})
+                    && (view_choice.0)() == crate::view::View::Cards
+                {
+                    navigator.replace(Route::HomeView {});
+                }
             }
             // Back replaces rather than pushes, so `Esc` out of a tag does not pile up
             // history entries the user then has to walk back through.

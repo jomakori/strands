@@ -67,9 +67,10 @@ test.describe("retry affordance", () => {
 
     await page.goto("/");
     // The grid read is stubbed to nothing above, so the surface is up once it has answered —
-    // an empty grid, not a sample one (T25). The account link is the shell's own footer.
-    await expect(page.locator("#account-link")).toBeVisible();
-    await page.locator("#account-link").click();
+    // an empty grid, not a sample one (T25). The account orb is the shell's own header.
+    await expect(page.locator("#acctBtn")).toBeVisible();
+    await page.locator("#acctBtn").click();
+    await page.locator("#acctMenu .menu-head").click();
     await expect(page).toHaveURL(/\/account$/);
 
     const button = await retryControl(page);
@@ -204,11 +205,13 @@ test.describe("retry affordance", () => {
     const calls = await failing(page, "**/api/v1/tags");
 
     await page.goto("/");
-    await expect(page.locator("#constellation-link")).toBeVisible();
-    await page.locator("#constellation-link").click();
-    await expect(page).toHaveURL(/\/constellation$/);
+    await expect(page.locator("#viewSel")).toBeVisible();
+    await page.locator('#viewSel button[data-view="const"]').click();
+    await expect(page.locator("#constellation-view")).toBeVisible();
 
-    const button = await retryControl(page);
+    // Scoped to the graph's own notice: the grid's failure banner is on the same page and
+    // would otherwise satisfy this test even if the view never switched.
+    const button = await retryControl(page, "#constellation-view .load-error");
     const before = calls.length;
     expect(before).toBeGreaterThan(0);
 
@@ -250,7 +253,7 @@ test.describe("retry affordance", () => {
     await page.goto("/");
     // Every read fails here, the grid's included: the surface is up once the failure has been
     // rendered, not when rows exist (T25 moved the grid onto the server's answer).
-    await expect(page.locator("#account-link")).toBeVisible();
+    await expect(page.locator("#acctBtn")).toBeVisible();
     await page.keyboard.press(",");
     await expect(page).toHaveURL(/\/settings$/);
 

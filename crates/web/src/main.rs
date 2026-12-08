@@ -1,6 +1,7 @@
 //! Strands web SPA entrypoint — Dioxus 0.7, web-only build, no SSR (spec D1).
 
 mod account;
+mod account_menu;
 mod api;
 mod capture;
 mod collections_pick;
@@ -23,6 +24,7 @@ mod session;
 mod settings;
 mod signin;
 mod state;
+mod view;
 mod whatsapp_pick;
 
 use dioxus::prelude::*;
@@ -56,7 +58,12 @@ fn App() -> Element {
     let load = home::install(grid);
     use_context_provider(|| load);
 
+    // The choice sits above the router so the deep link, selector and `V` share it (T36).
+    use_context_provider(view::ViewChoice::new);
+
     let mut session = use_signal(|| Session::Probing);
+    // The account menu reads the same probe every screen is gated on, so it never fetches twice.
+    use_context_provider(|| session);
     // `api` reports a refused call through this handle, which is how an in-app 401 gets the
     // visitor back to the gate without every screen having to know about sign-in.
     use_hook(move || session::install(session));

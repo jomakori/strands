@@ -13,7 +13,9 @@ use strands_api_types::{LinkSummary, TagSummary};
 use uuid::Uuid;
 
 use crate::api;
+use crate::home::HomeView;
 use crate::state::{self, RetryNotice, Skeleton};
+use crate::view::{View, ViewChoice};
 
 /// One node in the graph, whether or not it has an edge.
 struct Node {
@@ -87,8 +89,21 @@ fn stroke_opacity(score: u8) -> f64 {
     0.25 + f64::from(score.min(100)) / 200.0
 }
 
+/// `/constellation` is a deep link into the feed with the graph already chosen (T36).
 #[component]
 pub fn Constellation() -> Element {
+    let view = use_context::<ViewChoice>();
+    // A deep link is a request, not a render-time write: the choice is applied once the
+    // component is mounted.
+    use_effect(move || view.choose(View::Constellation));
+    rsx! {
+        HomeView {}
+    }
+}
+
+/// The graph itself, rendered in place of the card grid when that view is chosen.
+#[component]
+pub fn ConstellationGraph() -> Element {
     let mut refresh = use_signal(|| 0_u32);
     let selected = use_signal(|| None::<Uuid>);
     let mut judging = use_signal(|| false);
@@ -151,12 +166,7 @@ pub fn Constellation() -> Element {
     });
 
     rsx! {
-        main { class: "constellation",
-            header { class: "constellation-head",
-                h1 { "Constellation" }
-                p { class: "sub", "Tags that keep showing up together, and why." }
-            }
-
+        div { class: "constellation constellation-inline", id: "constellation-view",
             if let Some(message) = failure {
                 RetryNotice {
                     message: format!("Could not load the constellation: {message}"),

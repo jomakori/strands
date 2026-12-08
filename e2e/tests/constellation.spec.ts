@@ -61,10 +61,11 @@ async function openConstellation(page: any, links: unknown[]) {
     return route.fulfill({ status: 404, body: "unexpected request" });
   });
 
-  // Client-side navigation: the static bundle server has no `/constellation` file.
+  // In place: the selector swaps the feed's view and the URL never moves (T36).
   await page.goto("/");
-  await page.locator("#constellation-link").click();
-  await expect(page).toHaveURL(/\/constellation$/);
+  await page.locator('#viewSel button[data-view="const"]').click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.locator("#constellation-view")).toBeVisible();
 }
 
 test.describe("constellation", () => {

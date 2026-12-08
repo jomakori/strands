@@ -287,7 +287,7 @@ test.describe("Google Photos album picker", () => {
   }) => {
     await stubApi(page);
     await page.goto("/");
-    await expect(page.locator("#account-link")).toBeVisible();
+    await expect(page.locator("#acctBtn")).toBeVisible();
     await page.keyboard.press(",");
     await expect(page).toHaveURL(/\/settings$/);
 

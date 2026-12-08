@@ -59,6 +59,15 @@ pub async fn me() -> Result<Profile, ApiError> {
     get_json("/api/v1/me").await
 }
 
+/// `POST /auth/logout` — drops the session cookie server-side.
+pub async fn logout() -> Result<(), ApiError> {
+    let response = Request::post("/auth/logout").send().await?;
+    if !response.ok() {
+        return Err(status_error(response.status()));
+    }
+    Ok(())
+}
+
 /// `GET /api/v1/tags` — every tag the caller owns.
 pub async fn list_tags() -> Result<Vec<TagSummary>, ApiError> {
     get_json("/api/v1/tags").await
