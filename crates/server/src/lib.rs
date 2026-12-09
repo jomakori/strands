@@ -19,6 +19,7 @@ pub mod ingest;
 pub mod links;
 pub mod llm;
 pub mod oauth;
+pub mod media;
 pub mod photos;
 pub mod places;
 pub mod search;
