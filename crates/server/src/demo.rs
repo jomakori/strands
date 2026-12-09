@@ -263,22 +263,21 @@ pub async fn seed(pool: &PgPool) -> Result<DemoAccount, sqlx::Error> {
             // A thread with no preview reads as a bare title, so the demo gives every thread
             // one: the drawn tile stands in for the picture the real product would render.
             if let (Some(note_id), Some(kind)) = (first_note, first_kind) {
-                if let Ok(tile) = thumbs::render("", &[], kind) {
-                    sqlx::query(
-                        "INSERT INTO note_thumbnails \
-                            (note_id, user_id, content_type, bytes, width, height) \
-                         VALUES ($1, $2, $3, $4, $5, $6) \
-                         ON CONFLICT (note_id) DO NOTHING",
-                    )
-                    .bind(note_id)
-                    .bind(user_id)
-                    .bind(&tile.content_type)
-                    .bind(&tile.bytes)
-                    .bind(tile.width)
-                    .bind(tile.height)
-                    .execute(pool)
-                    .await?;
-                }
+                let tile = thumbs::render("", &[], kind);
+                sqlx::query(
+                    "INSERT INTO note_thumbnails \
+                        (note_id, user_id, content_type, bytes, width, height) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (note_id) DO NOTHING",
+                )
+                .bind(note_id)
+                .bind(user_id)
+                .bind(&tile.content_type)
+                .bind(&tile.bytes)
+                .bind(tile.width)
+                .bind(tile.height)
+                .execute(pool)
+                .await?;
             }
         }
     }
