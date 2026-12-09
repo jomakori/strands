@@ -71,8 +71,11 @@ test.describe("sign-in gate", () => {
     await expectGateOnly(page);
     // The root is the only route that carries no `next`: the server defaults there.
     await expect(page.locator("#sign-in")).toHaveAttribute("href", "/auth/google");
-    // One way in, and it is a link out to the server's OIDC start — not a form.
-    await expect(page.locator("#gate a, #gate button")).toHaveCount(1);
+    // One way in — a link out to the server's OIDC start, not a form — and the two policy
+    // pages, which a visitor reads before deciding whether to use it at all.
+    await expect(page.locator("#gate a")).toHaveCount(3);
+    await expect(page.locator("#gate-privacy")).toHaveAttribute("href", "/privacy");
+    await expect(page.locator("#gate-terms")).toHaveAttribute("href", "/terms");
 
     // The watcher is what test 2 uses to say "the gate never appeared"; prove it can see a
     // gate, or that assertion would be vacuous.
@@ -251,5 +254,36 @@ test.describe("sign-in gate", () => {
       path: `captures/${testInfo.project.name}-signin-gate-viewport.png`,
       fullPage: false,
     });
+  });
+
+  // Google will not verify the app until its policy pages answer to an anonymous visitor, and
+  // those two URLs go into the consent screen. So: no session, real bundle, real prose.
+  for (const [path, heading, marker] of [
+    ["/privacy", "Privacy", "Google API Services User Data Policy"],
+    ["/terms", "Terms", "your notes are yours"],
+  ] as const) {
+    test(`${path} reads with no session at all`, async ({ page }, testInfo) => {
+      await page.goto(path);
+
+      await expect(page.locator("#gate")).toHaveCount(0);
+      await expect(page.locator("main.legal h1")).toHaveText(heading);
+      await expect(page.locator("main.legal")).toContainText(marker);
+      await expect(page.locator("main.legal")).not.toContainText("undefined");
+
+      await awaitSplashGone(page);
+      await page.screenshot({
+        path: `captures/${testInfo.project.name}-policy${path.replace("/", "-")}.png`,
+        fullPage: true,
+      });
+    });
+  }
+
+  test("the gate's policy link reaches the policy, not the gate again", async ({ page }) => {
+    await page.goto("/");
+    await page.locator("#gate-privacy").click();
+
+    await expect(page).toHaveURL(/\/privacy$/);
+    await expect(page.locator("main.legal h1")).toHaveText("Privacy");
+    await expect(page.locator("#sign-in")).toHaveCount(0);
   });
 });

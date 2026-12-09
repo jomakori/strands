@@ -15,6 +15,7 @@ mod help;
 mod home;
 mod import;
 mod keys;
+mod legal;
 mod nav;
 mod photos_pick;
 mod pull;
@@ -92,7 +93,16 @@ fn App() -> Element {
         document::Style { {STYLES} }
         {match current {
             Session::Probing => rsx! { signin::Probing {} },
-            Session::SignedOut => rsx! { signin::SignIn { next: current_path() } },
+            // The policy pages answer to nobody's session: a reviewer, or anyone deciding whether
+            // to sign in, has to be able to read them before there is an account to read them with.
+            Session::SignedOut => {
+                let path = current_path();
+                match path.as_str() {
+                    "/privacy" => rsx! { legal::Privacy {} },
+                    "/terms" => rsx! { legal::Terms {} },
+                    _ => rsx! { signin::SignIn { next: path.clone() } },
+                }
+            }
             Session::SignedIn(_) => rsx! { Router::<Route> {} },
         }}
     }

@@ -82,7 +82,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/notes/{note_id}/thumbnail", get(note_thumbnail))
         .route(
             "/api/v1/notes/{note_id}/media",
-            post(upload_note_media).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+            get(note_media)
+                .post(upload_note_media)
+                .layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
 }
 
@@ -640,6 +642,19 @@ pub async fn note_thumbnail(
         preview.bytes,
         max_age,
     ))
+}
+
+/// `GET /api/v1/notes/{note_id}/media` — the stored bytes, or the preview when the
+/// note carries none, so the viewer never opens on a broken image.
+pub async fn note_media(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(note_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    match media::get(&state.pool, note_id, user.id).await? {
+        Some((content_type, bytes)) => Ok(preview_response(content_type, bytes, 86400)),
+        None => note_thumbnail(State(state), user, Path(note_id)).await,
+    }
 }
 
 /// Answers a thumbnail with its type and a private cache window.

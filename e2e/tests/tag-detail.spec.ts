@@ -47,6 +47,35 @@ test.describe("tag detail", () => {
     await expect(page.locator("#grid [data-tag-id]")).toHaveCount(16);
   });
 
+  test("a thumbnail opens the media and Escape closes it", async ({
+    page,
+  }, testInfo) => {
+    await page.goto("/");
+    await page.locator("#grid [data-tag-id]").first().click();
+    await awaitSplashGone(page);
+
+    // the row's preview is a real button, so a keyboard user opens it with Enter
+    const thumb = page.locator(".path-thumb-btn").first();
+    await expect(thumb).toBeVisible();
+    await thumb.focus();
+    await page.keyboard.press("Enter");
+
+    const viewer = page.getByRole("dialog");
+    await expect(viewer).toBeVisible();
+    const image = viewer.locator("img");
+    await expect(image).toHaveJSProperty("complete", true);
+    expect(
+      await image.evaluate((img: HTMLImageElement) => img.naturalWidth),
+    ).toBeGreaterThan(0);
+
+    await page.screenshot({
+      path: `captures/${testInfo.project.name}-media-viewer.png`,
+    });
+
+    await page.keyboard.press("Escape");
+    await expect(viewer).toHaveCount(0);
+  });
+
   test("a path entry collapses and expands independently", async ({
     page,
   }) => {

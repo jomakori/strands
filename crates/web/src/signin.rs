@@ -8,7 +8,8 @@ use dioxus::prelude::*;
 
 use crate::session;
 
-/// The signed-out screen: product name, one line of what it is for, one way in.
+/// The signed-out screen: product name, what the app is for, and the two policy pages a
+/// visitor is entitled to read before they hand over an account.
 ///
 /// `next` is the route the visitor was trying to reach, so signing in returns them there
 /// instead of dumping everybody on the grid.
@@ -20,7 +21,16 @@ pub fn SignIn(next: String) -> Element {
             div { class: "gate-card",
                 h1 { class: "gate-title", "Strands" }
                 p { class: "gate-line", "A note for every tag." }
+                p { class: "gate-about",
+                    "Save a note or a link, file it under a tag, and ask what that tag has been \
+                     collecting. Signing in with Google returns your name and address and nothing \
+                     more: no mailbox is read, and Photos is only touched if you connect it yourself."
+                }
                 a { class: "gate-cta", id: "sign-in", href: "{href}", "Sign in with Google" }
+                nav { class: "gate-links", "aria-label": "Legal",
+                    a { class: "gate-link", id: "gate-privacy", href: "/privacy", "Privacy" }
+                    a { class: "gate-link", id: "gate-terms", href: "/terms", "Terms" }
+                }
             }
         }
     }

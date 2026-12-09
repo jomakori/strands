@@ -24,6 +24,7 @@ use crate::help::ShortcutMap;
 use crate::home::HomeView;
 use crate::import::ImportWizard;
 use crate::keys::{self, Shortcuts};
+use crate::legal::{Privacy, Terms};
 use crate::pull::Pull;
 use crate::search::SearchSheet;
 use crate::settings::Settings;
@@ -56,6 +57,14 @@ pub enum Route {
 
     #[route("/account")]
     Account {},
+
+    // Public policy pages. They are routes as well as being rendered above the gate, so a
+    // signed-in visitor following the same link lands on the identical page.
+    #[route("/privacy")]
+    Privacy {},
+
+    #[route("/terms")]
+    Terms {},
 }
 
 /// App shell: the active route, plus the overlays and the one listener every route shares.
