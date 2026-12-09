@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::api::{self, ApiError};
 use crate::data::{self, Tag, ThreadPreview};
+use crate::focus_trap::use_focus_trap;
 use crate::home::{CatGlyph, Grid, HomeLoad, Phase};
 use crate::keys::Shortcuts;
 use crate::nav::ScreenHead;
@@ -252,6 +253,8 @@ fn focused_thread_id() -> Option<String> {
 #[component]
 fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Element {
     let mut open = use_signal(|| true);
+    let mut viewer = use_signal(|| false);
+    use_focus_trap(viewer, "media-viewer");
     let grid = use_context::<Grid>().0;
     let notice = use_context::<DetailNotice>().0;
     let tag_id = tag.id.clone();
@@ -269,12 +272,21 @@ fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Eleme
             "data-thread-id": "{thread.id}",
             div { class: "path-head",
                 if let Some(note_id) = thread.thumb_note_id.clone() {
-                    img {
-                        class: "path-thumb",
-                        src: "/api/v1/notes/{note_id}/thumbnail",
-                        alt: "",
-                        "loading": "lazy",
-                        "data-thumb": "true",
+                    button {
+                        class: "path-thumb-btn",
+                        r#type: "button",
+                        "aria-label": "Open the media on “{thread.title}”",
+                        onclick: {
+                            let mut open_viewer = viewer;
+                            move |_| open_viewer.set(true)
+                        },
+                        img {
+                            class: "path-thumb",
+                            src: "/api/v1/notes/{note_id}/thumbnail",
+                            alt: "",
+                            "loading": "lazy",
+                            "data-thumb": "true",
+                        }
                     }
                 }
                 button {
@@ -297,6 +309,46 @@ fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Eleme
                 ol { class: "path-segments", "data-path-segments": "true",
                     for (index, segment) in segments.iter().enumerate() {
                         li { key: "{index}", class: "path-segment", "{segment}" }
+                    }
+                }
+            }
+        }
+        if viewer() {
+            if let Some(note_id) = thread.thumb_note_id.clone() {
+                div {
+                    id: "media-viewer",
+                    class: "media-viewer",
+                    role: "dialog",
+                    "aria-modal": "true",
+                    "aria-label": "Media on “{thread.title}”",
+                    tabindex: "-1",
+                    onkeydown: {
+                        let mut open_viewer = viewer;
+                        move |event| {
+                            if event.key().to_string() == "Escape" {
+                                event.stop_propagation();
+                                open_viewer.set(false);
+                            }
+                        }
+                    },
+                    onclick: {
+                        let mut open_viewer = viewer;
+                        move |_| open_viewer.set(false)
+                    },
+                    img {
+                        class: "media-viewer-image",
+                        src: "/api/v1/notes/{note_id}/media",
+                        alt: "",
+                        onclick: move |event| event.stop_propagation(),
+                    }
+                    button {
+                        class: "media-viewer-close",
+                        r#type: "button",
+                        onclick: {
+                            let mut open_viewer = viewer;
+                            move |_| open_viewer.set(false)
+                        },
+                        "Close"
                     }
                 }
             }

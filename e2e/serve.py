@@ -296,7 +296,7 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/v1/tags":
             return self._json(200, [self._summary(store, tag) for tag in store["tags"].values()])
 
-        note_id = self._match(path, r"/api/v1/notes/([^/]+)/thumbnail")
+        note_id = self._match(path, r"/api/v1/notes/([^/]+)/(?:thumbnail|media)")
         if note_id is not None:
             if note_id not in store["notes"]:
                 return self._json(404, {"error": "no such note"})

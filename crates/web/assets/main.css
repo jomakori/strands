@@ -1526,12 +1526,57 @@ button {
 }
 
 .path-thumb {
-  flex: none;
+  display: block;
   width: 44px;
   height: 44px;
   border-radius: 8px;
   object-fit: cover;
   background: var(--surface-2, rgba(255, 255, 255, 0.06));
+}
+
+.path-thumb-btn {
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  cursor: zoom-in;
+}
+
+.path-thumb-btn:focus-visible {
+  outline: 2px solid var(--focus, #7aa2f7);
+  outline-offset: 2px;
+}
+
+.media-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.82);
+}
+
+.media-viewer-image {
+  max-width: min(100%, 1200px);
+  max-height: 100%;
+  border-radius: 10px;
+  object-fit: contain;
+}
+
+.media-viewer-close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  font: inherit;
+  padding: 8px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  cursor: pointer;
 }
 
 .path-archive {
