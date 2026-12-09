@@ -693,7 +693,7 @@ async fn upload_note_media(
     let raw = body.to_vec();
     let preview = tokio::task::spawn_blocking(move || thumbs::render(&content_type, &raw, ""))
         .await
-    .map_err(|err| AppError::Unavailable(format!("preview render failed: {err}")))?;
+        .map_err(|err| AppError::Unavailable(format!("preview render failed: {err}")))?;
 
     sqlx::query(
         "INSERT INTO note_thumbnails (note_id, user_id, content_type, bytes, width, height) \
