@@ -24,6 +24,7 @@ Every other path falls back to `index.html` so a deep link boots the app; the de
 serves its client-side routes the same way.
 """
 
+import base64
 import functools
 import http.server
 import json
@@ -41,6 +42,17 @@ mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 
 SESSION_COOKIE = "strands_session"
+
+#: A 64px tile, standing in for what the server renders for a note without bytes.
+THUMB_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAABVklEQVR42tXCaSsDAADH4f/HcYSQ"
+    "I+aIaXM1k2vCck1D29ja5iZHrpYjVyJJkpIkKUmSkiQlSVKSJCVJyluf4/f0qHP9D13BtV90BVZ/"
+    "0OVf+UaXb/kLXd6lT3S1L36gyzP/ji733Bu6XLOv6GqdfkFXy9QzuppDT+hyTj6iq2niAV2OsXt0"
+    "NY7eoat+5BZddUM36KodvEaXfeAKXTX9l+iq7r1AV1X3Oboqu87QZes4RVdF4ARdZf5jdJX6jtBV"
+    "4j1EV3HbAbqs7n10Fbn20GVp3UVXYfMOugqc2+jKb9pCV65jE13mhg10merW0ZVTu4Yuo30FXdk1"
+    "y+jKqlpCV2blAroybHPoSi+fQZehdApdqSUhdKUUT6Ir2TqOriTLKLoSC4fRlVAwiK74vAF0xZn7"
+    "0BVr6kFXTE4XuqKNQXRFZfnRFZnpQ1dERju6wtM86AozuND/ASRAElrpRN6pAAAAAElFTkSuQmCC"
+)
 #: A session id in the shape the server issues, so the fixture accepts it (server session.rs).
 SESSION_ID = "5f0c1f7a-0000-4000-8000-0000000000a1"
 #: The second seeded user: same shape, different rows, so isolation is observable.
@@ -211,6 +223,7 @@ def _store(session_id: str) -> dict:
         }
         tags = {}
         threads = {}
+        notes = {}
         now = _now()
         for name, category, rows in seed["tags"]:
             tag_id = _stable(session_id, f"tag/{name}")
@@ -222,6 +235,7 @@ def _store(session_id: str) -> dict:
             }
             for index, (title, minutes) in enumerate(rows):
                 thread_id = _stable(session_id, f"thread/{name}/{index}")
+                note_id = _stable(session_id, f"note/{name}/{index}")
                 threads[thread_id] = {
                     "id": thread_id,
                     "tag_id": tag_id,
@@ -229,12 +243,15 @@ def _store(session_id: str) -> dict:
                     "source_count": 1,
                     "updated_at": _iso(now - timedelta(minutes=minutes)),
                     "archived_at": None,
+                    "thumb_note_id": note_id,
                 }
+                notes[note_id] = thread_id
         STORE[session_id] = {
             "profile": seed["profile"],
             "categories": categories,
             "tags": tags,
             "threads": threads,
+            "notes": notes,
         }
         return STORE[session_id]
 
@@ -278,6 +295,12 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
             return self._json(200, list(store["categories"].values()))
         if path == "/api/v1/tags":
             return self._json(200, [self._summary(store, tag) for tag in store["tags"].values()])
+
+        note_id = self._match(path, r"/api/v1/notes/([^/]+)/thumbnail")
+        if note_id is not None:
+            if note_id not in store["notes"]:
+                return self._json(404, {"error": "no such note"})
+            return self._png(THUMB_PNG)
 
         tag_id = self._match(path, r"/api/v1/tags/([^/]+)/threads")
         if tag_id is not None:
@@ -356,6 +379,7 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
                 "source_count": 1,
                 "updated_at": _iso(_now()),
                 "archived_at": None,
+                "thumb_note_id": None,
             }
             store["threads"][thread["id"]] = thread
             return self._json(201, self._thread(thread))
@@ -398,6 +422,7 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
             "title": thread["title"],
             "source_count": thread["source_count"],
             "updated_at": thread["updated_at"],
+            "thumb_note_id": thread.get("thumb_note_id"),
         }
 
     def _inbox(self, store: dict) -> str:
@@ -485,6 +510,14 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _png(self, body: bytes) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, max-age=86400")
         self.end_headers()
         self.wfile.write(body)
 

@@ -111,6 +111,8 @@ pub struct ThreadPreview {
     pub title: String,
     /// Age in minutes at render time; the view formats it (see [`relative`]).
     pub age_minutes: u32,
+    /// Note whose preview stands for the thread, when one has media.
+    pub thumb_note_id: Option<String>,
 }
 
 impl ThreadPreview {
@@ -120,6 +122,7 @@ impl ThreadPreview {
             id,
             title,
             age_minutes: 0,
+            thumb_note_id: None,
         }
     }
 }
@@ -236,6 +239,7 @@ pub fn preview(thread: &ThreadSummary, now: DateTime<Utc>) -> ThreadPreview {
         id: thread.id.to_string(),
         title: thread.title.clone(),
         age_minutes: age_minutes(thread.updated_at, now),
+        thumb_note_id: thread.thumb_note_id.map(|id| id.to_string()),
     }
 }
 
@@ -325,6 +329,7 @@ pub fn add_strand(tags: &mut Vec<Tag>, strand: &Strand) {
         id: strand.thread_id.clone(),
         title: strand.title.clone(),
         age_minutes: 0,
+        thumb_note_id: None,
     };
 
     let at = tags

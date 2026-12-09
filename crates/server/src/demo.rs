@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthError;
 use crate::auth::identity::{BoxFuture, ConsentRequest, Identity, IdentityProvider};
+use crate::thumbs;
 
 /// The one switch that turns staging demo mode on.
 pub const DEMO_ENV: &str = "STRANDS_DEMO_MODE";
@@ -226,8 +227,12 @@ pub async fn seed(pool: &PgPool) -> Result<DemoAccount, sqlx::Error> {
             .execute(pool)
             .await?;
 
+            let mut first_note: Option<Uuid> = None;
+            let mut first_kind: Option<&'static str> = None;
+
             for (kind, source, body) in thread.notes {
                 let occurred_at = now - Duration::hours(6 + i64::from(note_index) * 11);
+                let note_id = demo_id(KIND_NOTE, note_index);
 
                 sqlx::query(
                     "INSERT INTO notes \
@@ -235,7 +240,7 @@ pub async fn seed(pool: &PgPool) -> Result<DemoAccount, sqlx::Error> {
                      VALUES ($1, $2, $3, $4, $5::note_kind, $6, $7, $8::note_source, $9) \
                      ON CONFLICT (user_id, dedupe_key) DO NOTHING",
                 )
-                .bind(demo_id(KIND_NOTE, note_index))
+                .bind(note_id)
                 .bind(user_id)
                 .bind(tag_id)
                 .bind(thread_id)
@@ -247,7 +252,32 @@ pub async fn seed(pool: &PgPool) -> Result<DemoAccount, sqlx::Error> {
                 .execute(pool)
                 .await?;
 
+                if first_note.is_none() {
+                    first_note = Some(note_id);
+                    first_kind = Some(*kind);
+                }
+
                 note_index += 1;
+            }
+
+            // A thread with no preview reads as a bare title, so the demo gives every thread
+            // one: the drawn tile stands in for the picture the real product would render.
+            if let (Some(note_id), Some(kind)) = (first_note, first_kind) {
+                let tile = thumbs::render("", &[], kind);
+                sqlx::query(
+                    "INSERT INTO note_thumbnails \
+                        (note_id, user_id, content_type, bytes, width, height) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (note_id) DO NOTHING",
+                )
+                .bind(note_id)
+                .bind(user_id)
+                .bind(&tile.content_type)
+                .bind(&tile.bytes)
+                .bind(tile.width)
+                .bind(tile.height)
+                .execute(pool)
+                .await?;
             }
         }
     }

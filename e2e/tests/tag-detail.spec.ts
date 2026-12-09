@@ -30,6 +30,12 @@ test.describe("tag detail", () => {
     await expect(entries.first()).toBeVisible();
     await expect(page.locator("[data-path-segments]").first()).toBeVisible();
 
+    const thumb = page.locator(".path-thumb").first();
+    await expect(thumb).toBeVisible();
+    await expect(thumb).toHaveJSProperty("complete", true);
+    const width = await thumb.evaluate((img: HTMLImageElement) => img.naturalWidth);
+    expect(width).toBeGreaterThan(0);
+
     await awaitSplashGone(page);
     await page.screenshot({
       path: `captures/${testInfo.project.name}-tag-detail.png`,

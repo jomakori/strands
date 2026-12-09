@@ -13,6 +13,8 @@ pub struct ThreadSummary {
     pub title: String,
     pub source_count: i32,
     pub updated_at: DateTime<Utc>,
+    /// Newest note in the thread that has media or a stored preview.
+    pub thumb_note_id: Option<Uuid>,
 }
 
 /// Body of `GET /api/v1/threads/{id}`, scoped to the caller (spec: a foreign
@@ -67,6 +69,7 @@ mod tests {
             title: "A night that starts at 2 a.m.".to_owned(),
             source_count: 2,
             updated_at: Utc::now(),
+            thumb_note_id: Some(Uuid::nil()),
         };
         let json = serde_json::to_string(&summary).expect("serialize");
         let back: ThreadSummary = serde_json::from_str(&json).expect("deserialize");

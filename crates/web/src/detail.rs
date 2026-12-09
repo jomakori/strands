@@ -268,6 +268,15 @@ fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Eleme
             "data-path-entry": "true",
             "data-thread-id": "{thread.id}",
             div { class: "path-head",
+                if let Some(note_id) = thread.thumb_note_id.clone() {
+                    img {
+                        class: "path-thumb",
+                        src: "/api/v1/notes/{note_id}/thumbnail",
+                        alt: "",
+                        "loading": "lazy",
+                        "data-thumb": "true",
+                    }
+                }
                 button {
                     class: "path-summary",
                     r#type: "button",
