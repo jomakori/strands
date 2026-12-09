@@ -25,10 +25,16 @@
 
 use std::sync::Arc;
 
+use crate::media;
+use crate::thumbs;
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::Path;
 use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -74,6 +80,10 @@ pub fn routes() -> Router<AppState> {
         // The bytes are stored, not referenced: this is the only way back to
         // them, and it obeys the same ownership rule as the note itself.
         .route("/api/v1/notes/{note_id}/thumbnail", get(note_thumbnail))
+        .route(
+            "/api/v1/notes/{note_id}/media",
+            post(upload_note_media).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
 }
 
 /// One session row, as the poll needs it.
@@ -586,17 +596,140 @@ pub async fn note_thumbnail(
     .fetch_optional(&state.pool)
     .await?;
 
-    let (content_type, bytes) = stored.ok_or(AppError::NotFound)?;
-    Ok((
+    if let Some((content_type, bytes)) = stored {
+        return Ok(preview_response(content_type, bytes, 86400));
+    }
+
+    let kind: Option<(String,)> =
+        sqlx::query_as("SELECT kind::text FROM notes WHERE id = $1 AND user_id = $2")
+            .bind(note_id)
+            .bind(user.id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let kind = kind.ok_or(AppError::NotFound)?.0;
+
+    let original = media::get(&state.pool, note_id, user.id).await?;
+    let persist = original.is_some();
+    let (content_type, input) = original.unwrap_or_default();
+    let hint = kind;
+    let preview = tokio::task::spawn_blocking(move || thumbs::render(&content_type, &input, &hint))
+        .await
+        .map_err(|err| AppError::Unavailable(format!("preview render failed: {err}")))?;
+
+    if persist {
+        sqlx::query(
+            "INSERT INTO note_thumbnails (note_id, user_id, content_type, bytes, width, height) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (note_id) DO UPDATE SET content_type = EXCLUDED.content_type, \
+             bytes = EXCLUDED.bytes, width = EXCLUDED.width, height = EXCLUDED.height",
+        )
+        .bind(note_id)
+        .bind(user.id)
+        .bind(&preview.content_type)
+        .bind(&preview.bytes)
+        .bind(preview.width)
+        .bind(preview.height)
+        .execute(&state.pool)
+        .await?;
+    }
+
+    // The tile is a stand-in until real bytes arrive, so it must not be cached for long.
+    let max_age = if persist { 86400 } else { 60 };
+    Ok(preview_response(
+        preview.content_type,
+        preview.bytes,
+        max_age,
+    ))
+}
+
+/// Answers a thumbnail with its type and a private cache window.
+fn preview_response(content_type: String, bytes: Vec<u8>, max_age: u32) -> Response {
+    (
         [
             (header::CONTENT_TYPE, content_type),
-            // The bytes for a given note never change, and the response is
-            // user-scoped, so a private cache is safe.
-            (header::CACHE_CONTROL, "private, max-age=86400".to_owned()),
+            (header::CACHE_CONTROL, format!("private, max-age={max_age}")),
         ],
         bytes,
     )
-        .into_response())
+        .into_response()
+}
+
+/// Stores a note's uploaded media and writes the preview rendered from it.
+async fn upload_note_media(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(note_id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    let owned: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM notes WHERE id = $1 AND user_id = $2")
+            .bind(note_id)
+            .bind(user.id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if owned.is_none() {
+        return Err(AppError::NotFound);
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| sniff_content_type(body.as_ref()).to_owned());
+
+    media::put(
+        &state.pool,
+        note_id,
+        user.id,
+        &content_type,
+        body.as_ref(),
+        0,
+        0,
+    )
+    .await?;
+
+    let raw = body.to_vec();
+    let preview = tokio::task::spawn_blocking(move || thumbs::render(&content_type, &raw, ""))
+        .await
+        .map_err(|err| AppError::Unavailable(format!("preview render failed: {err}")))?;
+
+    sqlx::query(
+        "INSERT INTO note_thumbnails (note_id, user_id, content_type, bytes, width, height) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (note_id) DO UPDATE SET content_type = EXCLUDED.content_type, \
+         bytes = EXCLUDED.bytes, width = EXCLUDED.width, height = EXCLUDED.height",
+    )
+    .bind(note_id)
+    .bind(user.id)
+    .bind(&preview.content_type)
+    .bind(&preview.bytes)
+    .bind(preview.width)
+    .bind(preview.height)
+    .execute(&state.pool)
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "width": preview.width, "height": preview.height })),
+    ))
+}
+
+/// Names a media type from magic bytes when the client sends no Content-Type.
+fn sniff_content_type(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [b'%', b'P', b'D', b'F', ..] => "application/pdf",
+        [b'R', b'I', b'F', b'F', ..] if bytes.get(8..12) == Some(&b"WEBP"[..]) => "image/webp",
+        [b'R', b'I', b'F', b'F', ..] if bytes.get(8..12) == Some(&b"WAVE"[..]) => "audio/wav",
+        [b'I', b'D', b'3', ..] => "audio/mpeg",
+        [0xFF, 0xFB, ..] => "audio/mpeg",
+        _ if bytes.get(4..8) == Some(&b"ftyp"[..]) => "video/mp4",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Record how a session ended, so a later poll does not re-run the import.

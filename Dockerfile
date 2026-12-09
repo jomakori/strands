@@ -47,7 +47,7 @@ RUN dx build --package strands-web --platform web --release \
 FROM debian:trixie-slim AS runtime
 
 RUN apt-get update \
- && apt-get install --yes --no-install-recommends ca-certificates \
+ && apt-get install --yes --no-install-recommends ca-certificates ffmpeg poppler-utils \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --uid 10001 --user-group --home-dir /app --shell /usr/sbin/nologin strands
