@@ -148,10 +148,15 @@ pub async fn list_threads(
             .await?;
     owned.ok_or(AppError::NotFound)?;
 
-    let rows: Vec<(Uuid, Uuid, String, i32, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT id, tag_id, title, source_count, updated_at \
-         FROM threads WHERE tag_id = $1 AND user_id = $2 AND archived_at IS NULL \
-         ORDER BY updated_at DESC",
+    let rows: Vec<(Uuid, Uuid, String, i32, DateTime<Utc>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT t.id, t.tag_id, t.title, t.source_count, t.updated_at, \
+                (SELECT n.id FROM notes n \
+                  WHERE n.thread_id = t.id AND n.user_id = t.user_id \
+                    AND (EXISTS (SELECT 1 FROM note_media m WHERE m.note_id = n.id) \
+                         OR EXISTS (SELECT 1 FROM note_thumbnails th WHERE th.note_id = n.id)) \
+                  ORDER BY n.created_at DESC LIMIT 1) AS thumb_note_id \
+           FROM threads t WHERE t.tag_id = $1 AND t.user_id = $2 AND t.archived_at IS NULL \
+          ORDER BY t.updated_at DESC",
     )
     .bind(tag_id)
     .bind(user.id)
@@ -161,12 +166,13 @@ pub async fn list_threads(
     let threads = rows
         .into_iter()
         .map(
-            |(id, tag_id, title, source_count, updated_at)| ThreadSummary {
+            |(id, tag_id, title, source_count, updated_at, thumb_note_id)| ThreadSummary {
                 id,
                 tag_id,
                 title,
                 source_count,
                 updated_at,
+                thumb_note_id,
             },
         )
         .collect();
