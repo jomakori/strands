@@ -2160,6 +2160,105 @@ button {
   color: var(--muted);
 }
 
+/* The landing paragraph: an unverified app is judged on whether its front door explains
+ * itself, so this is prose rather than a slogan, and it sits above the button. */
+.gate-about {
+  margin: 0 0 22px;
+  max-width: 42ch;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.gate-links {
+  display: flex;
+  gap: 18px;
+  margin-top: 18px;
+}
+
+.gate-link {
+  font-size: 13px;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.gate-link:hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+
+/* Policy pages: one column of prose, readable signed out or in. */
+.legal {
+  max-width: 68ch;
+  margin: 0 auto;
+  padding: 48px 20px calc(64px + env(safe-area-inset-bottom, 0px));
+  color: var(--fg);
+}
+
+.legal-head {
+  margin-bottom: 32px;
+}
+
+.legal-title {
+  margin: 0 0 6px;
+  font-family: var(--font-display);
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.legal-line {
+  margin: 0;
+  font-size: 15px;
+  color: var(--muted);
+}
+
+.legal-section {
+  margin-bottom: 26px;
+}
+
+.legal-heading {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.legal-p {
+  margin: 0 0 12px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: color-mix(in oklch, var(--fg) 84%, transparent);
+}
+
+.legal-list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: color-mix(in oklch, var(--fg) 84%, transparent);
+}
+
+.legal-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.legal-link:hover {
+  text-decoration: underline;
+}
+
+.legal-foot {
+  display: flex;
+  gap: 18px;
+  margin-top: 36px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+
 .gate-cta {
   display: flex;
   align-items: center;
