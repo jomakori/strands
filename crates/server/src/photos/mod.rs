@@ -25,20 +25,20 @@
 
 use std::sync::Arc;
 
+use crate::media;
+use crate::thumbs;
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::Path;
 use axum::extract::State;
-use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, Duration, Utc};
-use crate::media;
-use crate::thumbs;
 use sqlx::{Postgres, Transaction};
 use strands_api_types::{PhotoPickResult, PhotoPickState, PhotoSession, PickedPhoto};
 use strands_connector_photos::picker::BASE_URL_WINDOW_MINUTES;
@@ -635,7 +635,11 @@ pub async fn note_thumbnail(
 
     // The tile is a stand-in until real bytes arrive, so it must not be cached for long.
     let max_age = if persist { 86400 } else { 60 };
-    Ok(preview_response(preview.content_type, preview.bytes, max_age))
+    Ok(preview_response(
+        preview.content_type,
+        preview.bytes,
+        max_age,
+    ))
 }
 
 /// Answers a thumbnail with its type and a private cache window.
@@ -643,10 +647,7 @@ fn preview_response(content_type: String, bytes: Vec<u8>, max_age: u32) -> Respo
     (
         [
             (header::CONTENT_TYPE, content_type),
-            (
-                header::CACHE_CONTROL,
-                format!("private, max-age={max_age}"),
-            ),
+            (header::CACHE_CONTROL, format!("private, max-age={max_age}")),
         ],
         bytes,
     )
@@ -678,14 +679,20 @@ async fn upload_note_media(
         .map(str::to_owned)
         .unwrap_or_else(|| sniff_content_type(body.as_ref()).to_owned());
 
-    media::put(&state.pool, note_id, user.id, &content_type, body.as_ref(), 0, 0).await?;
+    media::put(
+        &state.pool,
+        note_id,
+        user.id,
+        &content_type,
+        body.as_ref(),
+        0,
+        0,
+    )
+    .await?;
 
-    let hint = String::new();
     let raw = body.to_vec();
-    let preview = tokio::task::spawn_blocking(move || {
-        thumbs::render(&content_type, &raw, &hint)
-    })
-    .await
+    let preview = tokio::task::spawn_blocking(move || thumbs::render(&content_type, &raw, ""))
+        .await
     .map_err(|err| AppError::Unavailable(format!("preview render failed: {err}")))?;
 
     sqlx::query(

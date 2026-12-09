@@ -61,9 +61,15 @@ fn from_video(bytes: &[u8]) -> Option<Thumb> {
 /// Runs `ffmpeg -ss <seek> -i <path> ... png -` and decodes the piped frame.
 fn video_frame(src: &Path, seek: &str) -> Option<DynamicImage> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-ss", seek, "-i"])
-        .arg(src)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
+    cmd.args(["-v", "error", "-ss", seek, "-i"]).arg(src).args([
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-",
+    ]);
     let out = run_bounded(cmd, HELPER_SECS)?;
     if !out.ok {
         return None;
@@ -76,19 +82,17 @@ fn video_frame(src: &Path, seek: &str) -> Option<DynamicImage> {
 fn from_audio(bytes: &[u8]) -> Option<Thumb> {
     let src = TempPath::write(bytes, "audio");
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-i"])
-        .arg(&src.0)
-        .args([
-            "-filter_complex",
-            "showwavespic=s=512x128:colors=#7aa2f7",
-            "-frames:v",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "-",
-        ]);
+    cmd.args(["-v", "error", "-i"]).arg(&src.0).args([
+        "-filter_complex",
+        "showwavespic=s=512x128:colors=#7aa2f7",
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-",
+    ]);
     let out = run_bounded(cmd, HELPER_SECS)?;
     if !out.ok {
         return None;
