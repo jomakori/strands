@@ -69,6 +69,7 @@ mod tests {
             title: "A night that starts at 2 a.m.".to_owned(),
             source_count: 2,
             updated_at: Utc::now(),
+            thumb_note_id: Some(Uuid::nil()),
         };
         let json = serde_json::to_string(&summary).expect("serialize");
         let back: ThreadSummary = serde_json::from_str(&json).expect("deserialize");
