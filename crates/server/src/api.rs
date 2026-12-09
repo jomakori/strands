@@ -128,6 +128,9 @@ pub async fn tag_detail(
     }))
 }
 
+/// Row shape of the thread list: identity, label, count, age, preview note.
+type ThreadRow = (Uuid, Uuid, String, i32, DateTime<Utc>, Option<Uuid>);
+
 /// Threads under one tag, if and only if the tag belongs to the caller.
 ///
 /// The ownership check runs before the list query: a foreign `tag_id` must
@@ -148,7 +151,7 @@ pub async fn list_threads(
             .await?;
     owned.ok_or(AppError::NotFound)?;
 
-    let rows: Vec<(Uuid, Uuid, String, i32, DateTime<Utc>, Option<Uuid>)> = sqlx::query_as(
+    let rows: Vec<ThreadRow> = sqlx::query_as(
         "SELECT t.id, t.tag_id, t.title, t.source_count, t.updated_at, \
                 (SELECT n.id FROM notes n \
                   WHERE n.thread_id = t.id AND n.user_id = t.user_id \
