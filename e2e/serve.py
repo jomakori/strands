@@ -24,17 +24,18 @@ Every other path falls back to `index.html` so a deep link boots the app; the de
 serves its client-side routes the same way.
 """
 
-import base64
 import functools
 import http.server
 import json
 import mimetypes
 import os
 import re
+import struct
 import sys
 import threading
 import urllib.parse
 import uuid
+import zlib
 from datetime import datetime, timedelta, timezone
 
 mimetypes.add_type("application/wasm", ".wasm")
@@ -43,16 +44,36 @@ mimetypes.add_type("text/css", ".css")
 
 SESSION_COOKIE = "strands_session"
 
-#: A 64px tile, standing in for what the server renders for a note without bytes.
-THUMB_PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAABVklEQVR42tXCaSsDAADH4f/HcYSQ"
-    "I+aIaXM1k2vCck1D29ja5iZHrpYjVyJJkpIkKUmSkiQlSVKSJCVJyluf4/f0qHP9D13BtV90BVZ/"
-    "0OVf+UaXb/kLXd6lT3S1L36gyzP/ji733Bu6XLOv6GqdfkFXy9QzuppDT+hyTj6iq2niAV2OsXt0"
-    "NY7eoat+5BZddUM36KodvEaXfeAKXTX9l+iq7r1AV1X3Oboqu87QZes4RVdF4ARdZf5jdJX6jtBV"
-    "4j1EV3HbAbqs7n10Fbn20GVp3UVXYfMOugqc2+jKb9pCV65jE13mhg10merW0ZVTu4Yuo30FXdk1"
-    "y+jKqlpCV2blAroybHPoSi+fQZehdApdqSUhdKUUT6Ir2TqOriTLKLoSC4fRlVAwiK74vAF0xZn7"
-    "0BVr6kFXTE4XuqKNQXRFZfnRFZnpQ1dERju6wtM86AozuND/ASRAElrpRN6pAAAAAElFTkSuQmCC"
-)
+#: The tile the server would render for a note without bytes, drawn here so the
+#: captures show real pixels: 64px for the row, 1200px for the viewer.
+def _tile(width: int, height: int) -> bytes:
+    def row(y: int) -> bytes:
+        r = 122 - 82 * y // (height - 1)
+        g = 162 - 102 * y // (height - 1)
+        b = 247 - 137 * y // (height - 1)
+        return b"\x00" + bytes((r, g, b)) * width
+
+    rows = b"".join(row(y) for y in range(height))
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(body))
+            + kind
+            + body
+            + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+#: The row preview and the full-size media the viewer opens.
+THUMB_PNG = _tile(64, 64)
+MEDIA_PNG = _tile(1200, 800)
 #: A session id in the shape the server issues, so the fixture accepts it (server session.rs).
 SESSION_ID = "5f0c1f7a-0000-4000-8000-0000000000a1"
 #: The second seeded user: same shape, different rows, so isolation is observable.
@@ -296,11 +317,12 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/v1/tags":
             return self._json(200, [self._summary(store, tag) for tag in store["tags"].values()])
 
-        note_id = self._match(path, r"/api/v1/notes/([^/]+)/(?:thumbnail|media)")
+        note_id = self._match(path, r"/api/v1/notes/([^/]+)/(thumbnail|media)")
         if note_id is not None:
             if note_id not in store["notes"]:
                 return self._json(404, {"error": "no such note"})
-            return self._png(THUMB_PNG)
+            full = path.endswith("/media")
+            return self._png(MEDIA_PNG if full else THUMB_PNG)
 
         tag_id = self._match(path, r"/api/v1/tags/([^/]+)/threads")
         if tag_id is not None:
