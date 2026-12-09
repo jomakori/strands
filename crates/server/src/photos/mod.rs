@@ -596,17 +596,61 @@ pub async fn note_thumbnail(
     .fetch_optional(&state.pool)
     .await?;
 
-    let (content_type, bytes) = stored.ok_or(AppError::NotFound)?;
-    Ok((
+    if let Some((content_type, bytes)) = stored {
+        return Ok(preview_response(content_type, bytes, 86400));
+    }
+
+    let kind: Option<(String,)> =
+        sqlx::query_as("SELECT kind::text FROM notes WHERE id = $1 AND user_id = $2")
+            .bind(note_id)
+            .bind(user.id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let kind = kind.ok_or(AppError::NotFound)?.0;
+
+    let original = media::get(&state.pool, note_id, user.id).await?;
+    let persist = original.is_some();
+    let (content_type, input) = original.unwrap_or_default();
+    let hint = kind;
+    let preview = tokio::task::spawn_blocking(move || thumbs::render(&content_type, &input, &hint))
+        .await
+        .map_err(|err| AppError::Unavailable(format!("preview render failed: {err}")))?;
+
+    if persist {
+        sqlx::query(
+            "INSERT INTO note_thumbnails (note_id, user_id, content_type, bytes, width, height) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (note_id) DO UPDATE SET content_type = EXCLUDED.content_type, \
+             bytes = EXCLUDED.bytes, width = EXCLUDED.width, height = EXCLUDED.height",
+        )
+        .bind(note_id)
+        .bind(user.id)
+        .bind(&preview.content_type)
+        .bind(&preview.bytes)
+        .bind(preview.width)
+        .bind(preview.height)
+        .execute(&state.pool)
+        .await?;
+    }
+
+    // The tile is a stand-in until real bytes arrive, so it must not be cached for long.
+    let max_age = if persist { 86400 } else { 60 };
+    Ok(preview_response(preview.content_type, preview.bytes, max_age))
+}
+
+/// Answers a thumbnail with its type and a private cache window.
+fn preview_response(content_type: String, bytes: Vec<u8>, max_age: u32) -> Response {
+    (
         [
             (header::CONTENT_TYPE, content_type),
-            // The bytes for a given note never change, and the response is
-            // user-scoped, so a private cache is safe.
-            (header::CACHE_CONTROL, "private, max-age=86400".to_owned()),
+            (
+                header::CACHE_CONTROL,
+                format!("private, max-age={max_age}"),
+            ),
         ],
         bytes,
     )
-        .into_response())
+        .into_response()
 }
 
 /// Stores a note's uploaded media and writes the preview rendered from it.
