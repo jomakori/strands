@@ -1,15 +1,20 @@
 //! Renders a 512px PNG preview for image/video/audio/pdf bytes, tiling on failure.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
 const EDGE: u32 = 512;
 const MAX_INPUT_BYTES: usize = 40 * 1024 * 1024;
+/// Wall clock a helper binary gets before it is killed and the tile is used.
+const HELPER_SECS: u64 = 15;
 
 /// A rendered thumbnail: always PNG bytes, plus the dimensions they decode to.
 pub struct Thumb {
@@ -55,14 +60,12 @@ fn from_video(bytes: &[u8]) -> Option<Thumb> {
 
 /// Runs `ffmpeg -ss <seek> -i <path> ... png -` and decodes the piped frame.
 fn video_frame(src: &Path, seek: &str) -> Option<DynamicImage> {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-ss", seek, "-i"])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-ss", seek, "-i"])
         .arg(src)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
+    let out = run_bounded(cmd, HELPER_SECS)?;
+    if !out.ok {
         return None;
     }
     let frame = image::load_from_memory(&out.stdout).ok()?;
@@ -72,8 +75,8 @@ fn video_frame(src: &Path, seek: &str) -> Option<DynamicImage> {
 /// Renders a 512x128 waveform via ffmpeg's showwavespic and re-encodes it.
 fn from_audio(bytes: &[u8]) -> Option<Thumb> {
     let src = TempPath::write(bytes, "audio");
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-i"])
         .arg(&src.0)
         .args([
             "-filter_complex",
@@ -85,11 +88,9 @@ fn from_audio(bytes: &[u8]) -> Option<Thumb> {
             "-vcodec",
             "png",
             "-",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+        ]);
+    let out = run_bounded(cmd, HELPER_SECS)?;
+    if !out.ok {
         return None;
     }
     finish(image::load_from_memory(&out.stdout).ok()?)
@@ -99,18 +100,64 @@ fn from_audio(bytes: &[u8]) -> Option<Thumb> {
 fn from_pdf(bytes: &[u8]) -> Option<Thumb> {
     let src = TempPath::write(bytes, "pdf");
     let prefix = TempPath::new();
-    let out = Command::new("pdftoppm")
-        .args(["-png", "-f", "1", "-l", "1", "-r", "60", "-singlefile"])
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args(["-png", "-f", "1", "-l", "1", "-r", "60", "-singlefile"])
         .arg(&src.0)
-        .arg(&prefix.0)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .arg(&prefix.0);
+    let out = run_bounded(cmd, HELPER_SECS)?;
+    if !out.ok {
         return None;
     }
     let page = std::fs::read(prefix.0.with_extension("png")).ok()?;
     finish(image::load_from_memory(&page).ok()?)
+}
+
+/// Runs a helper binary under a deadline, draining stdout so a full pipe cannot deadlock.
+fn run_bounded(mut cmd: Command, secs: u64) -> Option<Bounded> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdout.take()?;
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&sink);
+    let reader = thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(read) = pipe.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            if let Ok(mut out) = writer.lock() {
+                out.extend_from_slice(&chunk[..read]);
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let _ = reader.join();
+    let stdout = sink.lock().map(|out| out.clone()).unwrap_or_default();
+    Some(Bounded {
+        ok: finished && !stdout.is_empty(),
+        stdout,
+    })
+}
+
+/// What a helper binary returned inside its deadline.
+struct Bounded {
+    ok: bool,
+    stdout: Vec<u8>,
 }
 
 /// Fits the image in the 512 box and encodes it as PNG.
