@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 
 /// The one scope the Picker API grants: items the user picked, nothing else.
 pub const PHOTOS_SCOPE: &str = "https://www.googleapis.com/auth/photospicker.mediaitems.readonly";
@@ -163,12 +163,12 @@ pub fn dedupe_key(item: &PickedItem) -> String {
     format!("photo:item:{}", item.id)
 }
 
-/// Tag hint: the caption when there is one, else the time of day it was taken.
-pub fn tag_hint(item: &PickedItem) -> String {
-    match caption(item) {
-        Some(caption) => caption.to_owned(),
-        None => time_of_day(item.create_time).to_owned(),
-    }
+/// Tag hint: the caption, or nothing.
+///
+/// A photo Google gives us no caption for gets no invented label — the importer
+/// files it under its single `Photos` strand instead of guessing from the hour.
+pub fn tag_hint(item: &PickedItem) -> Option<&str> {
+    caption(item)
 }
 
 /// Note body: the caption, or a plain description, plus where it came from.
@@ -189,16 +189,6 @@ fn caption(item: &PickedItem) -> Option<&str> {
         .as_deref()
         .map(str::trim)
         .filter(|caption| !caption.is_empty())
-}
-
-fn time_of_day(at: Option<DateTime<Utc>>) -> &'static str {
-    match at.map(|moment| moment.hour()) {
-        Some(5..=11) => "Morning",
-        Some(12..=16) => "Afternoon",
-        Some(17..=21) => "Evening",
-        Some(_) => "Night",
-        None => "Photos",
-    }
 }
 
 #[cfg(test)]
@@ -225,18 +215,14 @@ mod tests {
 
     #[test]
     fn caption_wins_the_tag_hint() {
-        assert_eq!(
-            tag_hint(&item(Some("Lisbon tram"), Some(14))),
-            "Lisbon tram"
-        );
+        assert_eq!(tag_hint(&item(Some("Lisbon tram"), Some(14))), Some("Lisbon tram"));
     }
 
     #[test]
-    fn a_blank_caption_falls_back_to_the_hour() {
-        assert_eq!(tag_hint(&item(Some("   "), Some(14))), "Afternoon");
-        assert_eq!(tag_hint(&item(None, Some(7))), "Morning");
-        assert_eq!(tag_hint(&item(None, Some(2))), "Night");
-        assert_eq!(tag_hint(&item(None, None)), "Photos");
+    fn a_captionless_photo_has_no_tag_hint() {
+        assert_eq!(tag_hint(&item(Some("   "), Some(14))), None);
+        assert_eq!(tag_hint(&item(None, Some(7))), None);
+        assert_eq!(tag_hint(&item(None, None)), None);
     }
 
     #[test]

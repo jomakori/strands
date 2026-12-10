@@ -66,9 +66,12 @@ pub(crate) const CONNECTOR_KIND: &str = "google_photos";
 /// `Connector::manifest().id`, so writing under any other string here would
 /// make this import invisible to that future read.
 const LEDGER_CONNECTOR: &str = "photos";
-
 /// Appended to `notes.meta` so a note can be traced back to its pick.
 const IMPORT_LABEL: &str = "google_photos_picker";
+
+/// Category and tag a captionless pick lands in, created on first use.
+const PICKED_PHOTOS_NAME: &str = "Photos";
+const PICKED_PHOTOS_COLOR: &str = "#7aa2f7";
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -338,8 +341,6 @@ async fn import_items(
     .bind(user_id)
     .fetch_optional(&state.pool)
     .await?;
-    let category_id = category_id
-        .ok_or_else(|| AppError::BadRequest("no category exists to file a new tag under".into()))?;
 
     // The baseUrls were issued by the list call just now, so the window opens
     // here: checking the clock before each download turns "Google says 403" into
@@ -351,10 +352,29 @@ async fn import_items(
     let mut tag_ids: Vec<Uuid> = Vec::new();
     let mut picked: Vec<PickedPhoto> = Vec::new();
     let mut index: Option<TagIndex> = None;
+    let mut photos_tag_id: Option<Uuid> = None;
 
     for item in items {
         if Utc::now() >= download_until {
             return Ok(Import::Expired { created, skipped });
+        }
+
+        // A re-poll must not re-download, nor mint a tag for, what is already filed.
+        let already: Option<(Uuid, Uuid)> =
+            sqlx::query_as("SELECT id, tag_id FROM notes WHERE user_id = $1 AND dedupe_key = $2")
+                .bind(user_id)
+                .bind(dedupe_key(item))
+                .fetch_optional(&state.pool)
+                .await?;
+        if let Some((note_id, tag_id)) = already {
+            skipped += 1;
+            picked.push(PickedPhoto {
+                note_id,
+                title: Note::new(note_body(item), Source::GooglePhotos)?.title(),
+                tag_id,
+                created: false,
+            });
+            continue;
         }
 
         let thumbnail = match state.photos.thumbnail(token, &item.base_url).await {
@@ -374,11 +394,23 @@ async fn import_items(
         };
 
         let mut tx = state.pool.begin().await?;
-        let index = match index.as_mut() {
-            Some(index) => index,
-            None => index.insert(TagIndex::load(&mut tx, user_id, category_id).await?),
+        let tag_id = match tag_hint(item) {
+            Some(caption) => {
+                let index = match index.as_mut() {
+                    Some(index) => index,
+                    None => {
+                        let category_id = category_id.ok_or_else(|| {
+                            AppError::BadRequest(
+                                "no category exists to file a new tag under".into(),
+                            )
+                        })?;
+                        index.insert(TagIndex::load(&mut tx, user_id, category_id).await?)
+                    }
+                };
+                index.resolve(&mut tx, user_id, caption).await?
+            }
+            None => photos_tag(&mut tx, user_id, &mut photos_tag_id).await?,
         };
-        let tag_id = index.resolve(&mut tx, user_id, &tag_hint(item)).await?;
         if !tag_ids.contains(&tag_id) {
             tag_ids.push(tag_id);
         }
@@ -434,6 +466,44 @@ async fn import_items(
         tags: tag_ids,
         picked,
     })
+}
+
+/// The one strand captionless photos land in, created on first use.
+async fn photos_tag(
+    conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    cached: &mut Option<Uuid>,
+) -> Result<Uuid, AppError> {
+    if let Some(tag_id) = *cached {
+        return Ok(tag_id);
+    }
+    let category_id: Uuid = match sqlx::query_scalar(
+        "SELECT id FROM categories WHERE user_id = $1 AND name = $2",
+    )
+    .bind(user_id)
+    .bind(PICKED_PHOTOS_NAME)
+    .fetch_optional(&mut **conn)
+    .await?
+    {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO categories (id, user_id, name, color, position) VALUES \
+                 ($1, $2, $3, $4, (SELECT coalesce(max(position), -1) + 1 FROM categories \
+                  WHERE user_id = $2)) RETURNING id",
+            )
+            .bind(Uuid::new_v4())
+            .bind(user_id)
+            .bind(PICKED_PHOTOS_NAME)
+            .bind(PICKED_PHOTOS_COLOR)
+            .fetch_one(&mut **conn)
+            .await?
+        }
+    };
+    let mut index = TagIndex::load(conn, user_id, category_id).await?;
+    let tag_id = index.resolve(conn, user_id, PICKED_PHOTOS_NAME).await?;
+    *cached = Some(tag_id);
+    Ok(tag_id)
 }
 
 /// Insert one photo note, its thread and its preview; `None` when the item was
