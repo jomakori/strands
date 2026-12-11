@@ -721,6 +721,68 @@ async fn a_lapsed_download_url_recovers_through_a_new_session() {
     assert_eq!(harness.note_ids(&user).await.len(), 3);
 }
 
+/// An abandoned pick is retired, never revived: a `pending` session past its own
+/// window is neither handed out as a successor nor left pending forever.
+#[tokio::test]
+async fn a_stale_pending_pick_is_retired_not_revived() {
+    let Some(harness) = Harness::connect(three_picks()).await else {
+        return;
+    };
+    let user = harness.user("frank").await;
+    harness.connect_photos(&user).await;
+
+    // Two picks opened in a row and then walked away from, as a double-click
+    // leaves them: both still `pending`, both past their own window.
+    let abandoned = harness.start_pick(&user).await;
+    let also_abandoned = harness.start_pick(&user).await;
+    assert_ne!(abandoned, also_abandoned, "two picks are two sessions");
+    sqlx::query(
+        "UPDATE photo_picker_sessions SET expires_at = now() - interval '1 minute' \
+          WHERE user_id = $1 AND session_id IN ($2, $3)",
+    )
+    .bind(user.id)
+    .bind(&abandoned)
+    .bind(&also_abandoned)
+    .execute(&harness.pool)
+    .await
+    .expect("lapse both picks");
+
+    // Polling the first rotates to a live session, not to the other dead one.
+    let (status, body) = harness.poll(&user, &abandoned).await;
+    assert_eq!(status, StatusCode::OK, "stale poll: {body}");
+    assert_eq!(body["state"], "expired");
+    let replacement = body["session"]["session_id"]
+        .as_str()
+        .expect("the poll hands back a replacement")
+        .to_owned();
+    assert_ne!(replacement, abandoned, "a lapsed pick is not reused");
+    assert_ne!(
+        replacement, also_abandoned,
+        "a lapsed pending pick is never the successor: {body}"
+    );
+
+    // Both abandoned rows are retired, and nothing was imported by them.
+    let states: Vec<(String, String)> = sqlx::query_as(
+        "SELECT session_id, state FROM photo_picker_sessions \
+          WHERE user_id = $1 AND session_id <> $2",
+    )
+    .bind(user.id)
+    .bind(&replacement)
+    .fetch_all(&harness.pool)
+    .await
+    .expect("read session states");
+    assert_eq!(states.len(), 2, "{states:?}");
+    assert!(
+        states.iter().all(|(_, state)| state == "expired"),
+        "an abandoned pick is retired, not left pending: {states:?}"
+    );
+    assert_eq!(
+        harness.note_ids(&user).await.len(),
+        0,
+        "an abandoned pick imports nothing"
+    );
+}
+
 #[tokio::test]
 async fn a_pick_with_nothing_in_it_leaves_the_account_clean() {
     let Some(harness) = Harness::connect(Vec::new()).await else {

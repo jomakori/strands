@@ -930,6 +930,7 @@ async fn successor_or_new(
         "SELECT session_id, picker_uri, expires_at \
            FROM photo_picker_sessions \
           WHERE user_id = $1 AND state = 'pending' AND created_at > $2 \
+            AND expires_at > now() \
             AND collection_id IS NOT DISTINCT FROM $3 \
           ORDER BY created_at DESC \
           LIMIT 1",
@@ -969,6 +970,15 @@ async fn start_session(
         .create_session(token)
         .await
         .map_err(|error| picker_error(error, "starting a picker session"))?;
+
+    // Anything still `pending` past its own window was abandoned: retire it.
+    sqlx::query(
+        "UPDATE photo_picker_sessions SET state = 'expired' \
+          WHERE user_id = $1 AND state = 'pending' AND expires_at <= now()",
+    )
+    .bind(user_id)
+    .execute(&state.pool)
+    .await?;
 
     sqlx::query(
         "INSERT INTO photo_picker_sessions \
