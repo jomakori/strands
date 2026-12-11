@@ -242,7 +242,10 @@ mod tests {
 
     #[test]
     fn caption_wins_the_tag_hint() {
-        assert_eq!(tag_hint(&item(Some("Lisbon tram"), Some(14))), Some("Lisbon tram"));
+        assert_eq!(
+            tag_hint(&item(Some("Lisbon tram"), Some(14))),
+            Some("Lisbon tram")
+        );
     }
 
     #[test]

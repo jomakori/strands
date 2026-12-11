@@ -592,7 +592,12 @@ async fn an_original_too_large_keeps_the_note_and_its_preview() {
     let Some(harness) = Harness::connect(three_picks()).await else {
         return;
     };
-    harness.picker.state.lock().expect("script").refuse_originals = true;
+    harness
+        .picker
+        .state
+        .lock()
+        .expect("script")
+        .refuse_originals = true;
 
     let user = harness.user("erin").await;
     harness.connect_photos(&user).await;

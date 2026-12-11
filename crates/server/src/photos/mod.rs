@@ -496,12 +496,12 @@ async fn store_original(
             )
             .await;
             if let Err(error) = stored {
-                eprintln!("strands: could not store the original for {note_id}: {error}");
+                eprintln!("strands: could not store the original for {note_id}: {error:?}");
             }
         }
-        Err(PhotosError::MediaTooLarge) => eprintln!(
-            "strands: skipped the original for {note_id}: it exceeds the size cap"
-        ),
+        Err(PhotosError::MediaTooLarge) => {
+            eprintln!("strands: skipped the original for {note_id}: it exceeds the size cap")
+        }
         Err(error) => eprintln!("strands: skipped the original for {note_id}: {error}"),
     }
 }
@@ -515,29 +515,28 @@ async fn photos_tag(
     if let Some(tag_id) = *cached {
         return Ok(tag_id);
     }
-    let category_id: Uuid = match sqlx::query_scalar(
-        "SELECT id FROM categories WHERE user_id = $1 AND name = $2",
-    )
-    .bind(user_id)
-    .bind(PICKED_PHOTOS_NAME)
-    .fetch_optional(&mut **conn)
-    .await?
-    {
-        Some(id) => id,
-        None => {
-            sqlx::query_scalar(
-                "INSERT INTO categories (id, user_id, name, color, position) VALUES \
-                 ($1, $2, $3, $4, (SELECT coalesce(max(position), -1) + 1 FROM categories \
-                  WHERE user_id = $2)) RETURNING id",
-            )
-            .bind(Uuid::new_v4())
+    let category_id: Uuid =
+        match sqlx::query_scalar("SELECT id FROM categories WHERE user_id = $1 AND name = $2")
             .bind(user_id)
             .bind(PICKED_PHOTOS_NAME)
-            .bind(PICKED_PHOTOS_COLOR)
-            .fetch_one(&mut **conn)
+            .fetch_optional(&mut **conn)
             .await?
-        }
-    };
+        {
+            Some(id) => id,
+            None => {
+                sqlx::query_scalar(
+                    "INSERT INTO categories (id, user_id, name, color, position) VALUES \
+                 ($1, $2, $3, $4, (SELECT coalesce(max(position), -1) + 1 FROM categories \
+                  WHERE user_id = $2)) RETURNING id",
+                )
+                .bind(Uuid::new_v4())
+                .bind(user_id)
+                .bind(PICKED_PHOTOS_NAME)
+                .bind(PICKED_PHOTOS_COLOR)
+                .fetch_one(&mut **conn)
+                .await?
+            }
+        };
     let mut index = TagIndex::load(conn, user_id, category_id).await?;
     let tag_id = index.resolve(conn, user_id, PICKED_PHOTOS_NAME).await?;
     *cached = Some(tag_id);
@@ -1026,6 +1025,9 @@ fn picker_error(error: PhotosError, what: &str) -> AppError {
         }
         PhotosError::ThumbnailTooLarge => {
             AppError::BadRequest("the photo preview is larger than the size cap".to_owned())
+        }
+        PhotosError::MediaTooLarge => {
+            AppError::BadRequest("the photo is larger than the size cap".to_owned())
         }
         PhotosError::Transport(reason) => AppError::internal(
             "google photos",
