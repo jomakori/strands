@@ -258,6 +258,15 @@ test.describe("whatsapp connector row", () => {
     const input = whatsapp.locator('[data-testid="wa-pair-phone-input"]');
     await expect(input).toBeVisible();
     await input.fill("+1 555 123 4567");
+
+    // Capture the pairing row before the code is issued: toggle, phone input
+    // and Pair button together, which is the surface this change adds.
+    await awaitSplashGone(page);
+    await page.screenshot({
+      path: `captures/${testInfo.project.name}-settings-whatsapp-pair.png`,
+      fullPage: true,
+    });
+
     await whatsapp.locator('[data-testid="wa-pair-phone-submit"]').click();
 
     await expect(whatsapp.locator(".status-chip")).toHaveAttribute(
