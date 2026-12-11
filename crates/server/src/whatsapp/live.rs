@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use chrono::DateTime;
 use strands_core::UserId;
-use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::pair_code::{PairCodeOptions, PairError};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::store::InMemoryBackend;
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
@@ -60,6 +60,23 @@ const BUFFER_LIMIT: usize = 5_000;
 /// unlinking must not hang a request: the device is already gone by then.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// WhatsApp throttles pair-code requests per phone number and answers its own
+/// throttle with `bad-request`, the same status as malformed input, so the
+/// client is told both what happened and what still works.
+const PAIR_THROTTLED: &str = "WhatsApp is limiting pair-code requests for this number: wait a \
+     minute, then try again or scan the QR code";
+
+/// A pair-code failure in the words the pairing screen can show.
+fn pair_refusal_text(error: &PairError) -> String {
+    if error.lost_the_flow_to_another_request() {
+        return "a pairing code is already live: enter it, or wait for it to expire".to_owned();
+    }
+    match error.rejection() {
+        Some(rejection) if rejection.is_throttled() => PAIR_THROTTLED.to_owned(),
+        _ => format!("WhatsApp refused the pairing code ({error}): scan the QR code instead"),
+    }
+}
+
 /// State shared with the client's event callbacks.
 ///
 /// `std::sync::Mutex` on purpose: every critical section is a handful of
@@ -68,6 +85,8 @@ struct Shared {
     state: Mutex<LinkState>,
     chats: Mutex<BTreeMap<Jid, ChatSummary>>,
     buffer: Mutex<Vec<BufferedMessage>>,
+    /// Why the last pair-code request produced nothing, until a code arrives.
+    pair_refusal: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -76,6 +95,7 @@ impl Shared {
             state: Mutex::new(state),
             chats: Mutex::new(BTreeMap::new()),
             buffer: Mutex::new(Vec::new()),
+            pair_refusal: Mutex::new(None),
         }
     }
 
@@ -92,6 +112,29 @@ impl Shared {
     fn mutate(&self, event: impl FnOnce(&mut LinkState) -> Result<(), super::bridge::LinkError>) {
         let mut state = self.state.lock().expect("link state is never poisoned");
         let _ = event(&mut state);
+    }
+
+    /// Why the last pair-code request produced nothing, if it did.
+    fn pair_refusal(&self) -> Option<String> {
+        self.pair_refusal
+            .lock()
+            .expect("pair refusal is never poisoned")
+            .clone()
+    }
+
+    fn record_refusal(&self, reason: String) {
+        *self
+            .pair_refusal
+            .lock()
+            .expect("pair refusal is never poisoned") = Some(reason);
+    }
+
+    /// A code arrived, so the earlier refusal no longer describes anything.
+    fn clear_refusal(&self) {
+        *self
+            .pair_refusal
+            .lock()
+            .expect("pair refusal is never poisoned") = None;
     }
 
     fn record(&self, ctx: &MessageContext) {
@@ -266,6 +309,44 @@ impl WhatsAppSession for LiveSession {
         })
     }
 
+    fn pair_with_phone(&self, phone: String) -> BoxFuture<'_, Result<(), WhatsAppError>> {
+        Box::pin(async move {
+            // Read out of the slot and drop the guard: the client is an `Arc`,
+            // and a pairing request must not hold the handle lock across its
+            // network round trip.
+            let client = self
+                .handle
+                .lock()
+                .expect("handle is never poisoned")
+                .as_ref()
+                .map(BotHandle::client);
+            let Some(client) = client else {
+                return Err(WhatsAppError::NotLinked);
+            };
+            self.shared.clear_refusal();
+            client
+                .pair_with_code(PairCodeOptions {
+                    phone_number: phone,
+                    ..Default::default()
+                })
+                .await
+                .map(|_code| ())
+                .map_err(|error| {
+                    let refusal = pair_refusal_text(&error);
+                    // The earlier code is still on screen: recording a refusal
+                    // would contradict a pairing that is working.
+                    if !error.lost_the_flow_to_another_request() {
+                        self.shared.record_refusal(refusal.clone());
+                    }
+                    WhatsAppError::Rejected(refusal)
+                })
+        })
+    }
+
+    fn pair_refusal(&self) -> Option<String> {
+        self.shared.pair_refusal()
+    }
+
     fn unlink(&self) -> BoxFuture<'_, Result<(), WhatsAppError>> {
         Box::pin(async move {
             let Some(handle) = self.handle.lock().expect("handle is never poisoned").take() else {
@@ -341,6 +422,7 @@ impl SessionFactory for LiveFactory {
 
             let qr = Arc::clone(&shared);
             let pair = Arc::clone(&shared);
+            let refused = Arc::clone(&shared);
             let connected = Arc::clone(&shared);
             let logged_out = Arc::clone(&shared);
             let inbox = Arc::clone(&shared);
@@ -362,6 +444,8 @@ impl SessionFactory for LiveFactory {
                 .on_pair_code(move |code, timeout| {
                     let shared = Arc::clone(&pair);
                     async move {
+                        // A code arriving is the answer to any earlier refusal.
+                        shared.clear_refusal();
                         shared.mutate(|s| {
                             s.on_pair_code(PairingCode {
                                 value: code,
@@ -370,9 +454,29 @@ impl SessionFactory for LiveFactory {
                         })
                     }
                 })
+                .on_pair_code_error(move |error, _client| {
+                    let shared = Arc::clone(&refused);
+                    async move {
+                        // Without this the screen reads "waiting for scan" for
+                        // ever after a throttle, because no code ever arrives.
+                        let message = match error.rejection {
+                            Some(rejection) if rejection.is_throttled() => {
+                                PAIR_THROTTLED.to_owned()
+                            }
+                            _ => format!(
+                                "WhatsApp refused the pairing code ({}): scan the QR code instead",
+                                error.error
+                            ),
+                        };
+                        shared.record_refusal(message);
+                    }
+                })
                 .on_connected(move |_client| {
                     let shared = Arc::clone(&connected);
-                    async move { shared.mutate(LinkState::on_paired) }
+                    async move {
+                        shared.clear_refusal();
+                        shared.mutate(LinkState::on_paired)
+                    }
                 })
                 .on_logged_out(move |_info| {
                     let shared = Arc::clone(&logged_out);

@@ -64,6 +64,27 @@ const FAILED = {
   last_error: "the phone unlinked this device",
 };
 
+const UNLINKED = {
+  ...LINKED,
+  state: { state: "unlinked" },
+  chats: [],
+  allowlist: [],
+  last_error: null,
+};
+
+const AWAITING_SCAN_PHONE = {
+  ...LINKED,
+  state: {
+    state: "awaiting_scan",
+    qr: null,
+    pair_code: "ABCD-1234",
+    expires_in_seconds: 120,
+  },
+  chats: [],
+  allowlist: [],
+  last_error: null,
+};
+
 /** Settings is reached the way a user reaches it: the `,` binding, after signing in. */
 async function openSettings(page: Page) {
   await page.goto("/");
@@ -177,5 +198,86 @@ test.describe("whatsapp connector row", () => {
     await expect(whatsapp.locator(".status-chip")).toHaveText("Bridge down");
     await expect(whatsapp).toContainText("the phone unlinked this device");
     await expect(whatsapp.locator(".whatsapp-action").first()).toBeVisible();
+  });
+
+  test("pairs by phone number without disturbing the QR option", async ({
+    page,
+  }, testInfo) => {
+    await page.route("**/api/v1/**", async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (path.endsWith("/me")) {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(PROFILE),
+        });
+      }
+      if (path.endsWith("/whatsapp/pair") && request.method() === "POST") {
+        const body = request.postDataJSON() as { phone?: string } | null;
+        // The client forwards the raw value; the server owns digit-stripping.
+        expect(body?.phone).toBe("+1 555 123 4567");
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(AWAITING_SCAN_PHONE),
+        });
+      }
+      if (path.endsWith("/whatsapp")) {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(UNLINKED),
+        });
+      }
+      if (path.endsWith("/connectors")) {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify([WHATSAPP_ROW]),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: "[]",
+      });
+    });
+
+    await openSettings(page);
+
+    const whatsapp = page.locator(row);
+    const toggle = whatsapp.locator('[data-testid="wa-pair-phone-toggle"]');
+    await expect(toggle).toHaveText("Use phone number instead");
+    await expect(
+      whatsapp.locator('[data-testid="wa-pair-phone-form"]'),
+    ).toBeHidden();
+
+    await toggle.click();
+    await expect(toggle).toHaveText("Use the QR code instead");
+    const input = whatsapp.locator('[data-testid="wa-pair-phone-input"]');
+    await expect(input).toBeVisible();
+    await input.fill("+1 555 123 4567");
+
+    // Capture the pairing row before the code is issued: toggle, phone input
+    // and Pair button together, which is the surface this change adds.
+    await awaitSplashGone(page);
+    await page.screenshot({
+      path: `captures/${testInfo.project.name}-settings-whatsapp-pair.png`,
+      fullPage: true,
+    });
+
+    await whatsapp.locator('[data-testid="wa-pair-phone-submit"]').click();
+
+    await expect(whatsapp.locator(".status-chip")).toHaveAttribute(
+      "data-status",
+      "needs-sign-in",
+    );
+    await expect(whatsapp.locator(".whatsapp-pair-code")).toContainText(
+      "ABCD-1234",
+    );
+    // The toggle itself is still on screen: a phone pairing in progress never
+    // hides the path back to the QR, since either one can still win.
+    await expect(toggle).toBeVisible();
   });
 });

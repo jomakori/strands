@@ -223,6 +223,11 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
     let mut error = use_signal(|| summary.error.clone());
     let mut notice = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
+    // Phone-pairing toggle state, additive beside the QR (never replaces it).
+    let mut use_phone = use_signal(|| false);
+    let mut phone_number = use_signal(String::new);
+    let mut phone_busy = use_signal(|| false);
+    let mut phone_error = use_signal(|| None::<String>);
 
     use_future(move || async move {
         loop {
@@ -288,6 +293,64 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
             // Always on the row, before any button: this is the risk the user is
             // taking, and it does not disappear once the phone is linked.
             p { class: "whatsapp-disclosure", "data-unofficial": "true", "{disclosure}" }
+
+            // The phone-number alternative to scanning a QR (T28 follow-up): a
+            // toggle beside the QR row, not instead of it, so the first of the
+            // two to complete wins and neither cancels the other.
+            if !matches!(state, Some(WhatsAppLinkState::Linked)) {
+                div { class: "whatsapp-pair", "data-testid": "wa-pair-phone-panel",
+                    button {
+                        class: "whatsapp-action",
+                        r#type: "button",
+                        "data-testid": "wa-pair-phone-toggle",
+                        onclick: move |_| use_phone.set(!use_phone()),
+                        if use_phone() { "Use the QR code instead" } else { "Use phone number instead" }
+                    }
+                    if use_phone() {
+                        div { class: "whatsapp-add-chat", "data-testid": "wa-pair-phone-form",
+                            label { class: "whatsapp-add-label", r#for: "wa-pair-phone-input", "Pair by phone number" }
+                            input {
+                                id: "wa-pair-phone-input",
+                                class: "whatsapp-add-input",
+                                r#type: "text",
+                                inputmode: "tel",
+                                "data-testid": "wa-pair-phone-input",
+                                placeholder: "+1 555 123 4567",
+                                value: "{phone_number}",
+                                oninput: move |event| phone_number.set(event.value()),
+                            }
+                            button {
+                                class: "button",
+                                r#type: "button",
+                                "data-testid": "wa-pair-phone-submit",
+                                disabled: phone_busy() || phone_number().trim().is_empty(),
+                                onclick: move |_| {
+                                    let phone = phone_number().trim().to_owned();
+                                    if phone.is_empty() {
+                                        return;
+                                    }
+                                    phone_busy.set(true);
+                                    phone_error.set(None);
+                                    spawn(async move {
+                                        match api::whatsapp_pair_with_phone(phone).await {
+                                            Ok(status) => {
+                                                error.set(status.last_error.clone());
+                                                link.set(Some(status));
+                                            }
+                                            Err(failure) => phone_error.set(Some(state::describe(&failure))),
+                                        }
+                                        phone_busy.set(false);
+                                    });
+                                },
+                                "Pair"
+                            }
+                            if let Some(message) = phone_error() {
+                                p { class: "load-error-text", "data-testid": "wa-pair-phone-error", "{message}" }
+                            }
+                        }
+                    }
+                }
+            }
 
             match &state {
                 Some(WhatsAppLinkState::AwaitingScan { qr, pair_code, expires_in_seconds }) => rsx! {

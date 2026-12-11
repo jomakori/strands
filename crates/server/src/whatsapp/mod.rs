@@ -20,7 +20,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use strands_api_types::{
     WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppChat, WhatsAppImportReport,
-    WhatsAppLinkState, WhatsAppStatus,
+    WhatsAppLinkState, WhatsAppPairRequest, WhatsAppStatus,
 };
 use strands_core::UserId;
 use uuid::Uuid;
@@ -28,7 +28,9 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::error::AppError;
-use bridge::{AllowList, BufferedMessage, ChatSummary, Jid, LinkState, WhatsAppSession, select};
+use bridge::{
+    AllowList, BufferedMessage, ChatSummary, Jid, LinkState, WhatsAppError, WhatsAppSession, select,
+};
 use store::{SessionCipher, StoredChat};
 
 /// Mount the link under the versioned API.
@@ -82,20 +84,18 @@ async fn qr_image(State(state): State<AppState>, user: CurrentUser) -> Result<Re
 }
 
 /// Start pairing, or report the one already running.
+///
+/// `phone` in the body names the number to issue a code for; absent or blank
+/// keeps the number the deploy configured, which is what a bodyless request
+/// sends.
 async fn pair(
     State(state): State<AppState>,
     user: CurrentUser,
+    body: Option<Json<WhatsAppPairRequest>>,
 ) -> Result<Json<WhatsAppStatus>, AppError> {
     let cipher = cipher(&state)?;
     let row = store::connector(&state.pool, user.id).await?;
 
-    // A session the bridge reports as dead is not a pairing in progress: drop it
-    // and start a fresh one, which is what makes Retry pairing work.
-    if let Some(session) = state.whatsapp.session(user.id)
-        && session.state().is_dead()
-    {
-        state.whatsapp.forget(user.id);
-    }
     // A session the bridge reports as dead is not a pairing in progress: drop it
     // and start a fresh one, which is what makes Retry pairing work.
     if let Some(session) = state.whatsapp.session(user.id)
@@ -112,7 +112,49 @@ async fn pair(
             return Err(error.into());
         }
     }
+
+    let request = body.map(|Json(body)| body);
+    let requested = request.as_ref().and_then(requested_pair_phone);
+    if let Some(requested) = requested {
+        let phone = parse_pair_phone(requested)?;
+        let session = state.whatsapp.session(user.id).ok_or_else(|| {
+            AppError::Unavailable("the WhatsApp bridge has no session to ask for a code".to_owned())
+        })?;
+        session
+            .pair_with_phone(phone)
+            .await
+            .map_err(|error| match error {
+                // A refused number is the caller's to act on, not a server fault.
+                WhatsAppError::Rejected(reason) => AppError::BadRequest(reason),
+                other => other.into(),
+            })?;
+    }
     Ok(Json(build_status(&state, user.id).await?))
+}
+
+/// The number a pair request names, if it names one: blank counts as unset, so
+/// a form that posts an empty field keeps the number the deploy configured.
+fn requested_pair_phone(body: &WhatsAppPairRequest) -> Option<&str> {
+    body.phone
+        .as_deref()
+        .map(str::trim)
+        .filter(|phone| !phone.is_empty())
+}
+
+/// The digits of a number supplied at pairing time.
+///
+/// WhatsApp takes the international number with no JID, no local leading zero,
+/// so anything outside 7 to 15 digits is refused rather than guessed at.
+fn parse_pair_phone(phone: &str) -> Result<String, AppError> {
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return Err(AppError::BadRequest(format!(
+            "not a phone number: give the full international number, 7 to 15 digits, such as \
+             +1 555 123 4567 (got {})",
+            phone.trim()
+        )));
+    }
+    Ok(digits)
 }
 
 /// Replace the JID allowlist; an empty list is valid and imports nothing.
@@ -404,6 +446,12 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
         last_error = Some(reason.clone());
     }
 
+    // A pair-code refusal is live state and outranks a stored error: while it
+    // stands, the pairing screen must not keep reading "waiting for scan".
+    if let Some(refusal) = session.as_ref().and_then(|session| session.pair_refusal()) {
+        last_error = Some(refusal);
+    }
+
     Ok(WhatsAppStatus {
         state: link_state(state_snapshot),
         disclosure: WHATSAPP_DISCLOSURE.to_owned(),
@@ -418,9 +466,12 @@ fn link_state(state: LinkState) -> WhatsAppLinkState {
     match state {
         LinkState::Unlinked => WhatsAppLinkState::Unlinked,
         LinkState::AwaitingScan { qr, pair_code } => WhatsAppLinkState::AwaitingScan {
-            // The countdown belongs to the QR code: the pair code lives for the
-            // same window, so reading either from the QR keeps one owner.
-            expires_in_seconds: qr.as_ref().map_or(0, |code| code.expires_in_seconds),
+            // Whichever code the client is looking at owns the countdown: a
+            // phone-only pairing has no QR, and 0 seconds reads as expired.
+            expires_in_seconds: qr
+                .as_ref()
+                .or(pair_code.as_ref())
+                .map_or(0, |code| code.expires_in_seconds),
             qr: qr.map(|code| code.value),
             pair_code: pair_code.map(|code| code.value),
         },
@@ -492,5 +543,50 @@ mod tests {
     fn rejects_an_empty_number() {
         assert!(parse_number("").is_err());
         assert!(parse_number("   ").is_err());
+    }
+
+    #[test]
+    fn a_body_without_a_number_keeps_the_configured_one() {
+        assert_eq!(requested_pair_phone(&WhatsAppPairRequest::default()), None);
+        assert_eq!(
+            requested_pair_phone(&WhatsAppPairRequest {
+                phone: Some("   ".to_owned()),
+            }),
+            None,
+            "a blank field is not a number"
+        );
+        assert_eq!(
+            requested_pair_phone(&WhatsAppPairRequest {
+                phone: Some(" +1 612 ".to_owned()),
+            }),
+            Some("+1 612")
+        );
+    }
+
+    #[test]
+    fn keeps_the_digits_of_a_formatted_pairing_number() {
+        assert_eq!(
+            parse_pair_phone("+1 (612) 555-0100").expect("formatted number"),
+            "16125550100"
+        );
+    }
+
+    #[test]
+    fn rejects_a_pairing_number_without_digits() {
+        let error = parse_pair_phone("abc").expect_err("junk is refused");
+        match error {
+            AppError::BadRequest(message) => assert!(message.contains("7 to 15 digits")),
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_a_pairing_number_that_is_too_short() {
+        assert!(parse_pair_phone("123456").is_err());
+    }
+
+    #[test]
+    fn rejects_a_pairing_number_that_is_too_long() {
+        assert!(parse_pair_phone("1234567890123456").is_err());
     }
 }

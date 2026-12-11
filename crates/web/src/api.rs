@@ -19,7 +19,7 @@ use strands_api_types::{
     EditSummaryRequest, GenerateSummaryRequest, JudgeLinksResponse, LinkSummary, NewTag, NewThread,
     PhotoPickResult, PhotoSession, Profile, SearchResult, SummaryHistory, SummaryVersion,
     TagDetail, TagSummary, ThreadDetail, ThreadSummary, WhatsAppAddChat, WhatsAppAllowlist,
-    WhatsAppImportReport, WhatsAppStatus,
+    WhatsAppImportReport, WhatsAppPairRequest, WhatsAppStatus,
 };
 use uuid::Uuid;
 
@@ -254,6 +254,17 @@ pub async fn whatsapp_status() -> Result<WhatsAppStatus, ApiError> {
 /// already running (the QR refreshes on its own while the user scans).
 pub async fn whatsapp_pair() -> Result<WhatsAppStatus, ApiError> {
     post_no_body("/api/v1/whatsapp/pair").await
+}
+
+/// `POST /api/v1/whatsapp/pair` with a phone — ask for a code bound to that
+/// number instead of the one the deploy configured; the existing QR (if any)
+/// keeps running alongside it.
+pub async fn whatsapp_pair_with_phone(phone: String) -> Result<WhatsAppStatus, ApiError> {
+    post_json_reason(
+        "/api/v1/whatsapp/pair",
+        &WhatsAppPairRequest { phone: Some(phone) },
+    )
+    .await
 }
 
 /// `POST /api/v1/whatsapp/sync` — ask the phone for new messages, then import
