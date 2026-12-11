@@ -353,6 +353,7 @@ async fn import_items(
     let mut picked: Vec<PickedPhoto> = Vec::new();
     let mut index: Option<TagIndex> = None;
     let mut photos_tag_id: Option<Uuid> = None;
+    let mut originals: Vec<(Uuid, String)> = Vec::new();
 
     for item in items {
         if Utc::now() >= download_until {
@@ -429,6 +430,7 @@ async fn import_items(
         {
             Some(note_id) => {
                 created += 1;
+                originals.push((note_id, item.base_url.clone()));
                 picked.push(PickedPhoto {
                     note_id,
                     title,
@@ -458,6 +460,11 @@ async fn import_items(
             }
         }
         tx.commit().await?;
+
+        // The original is fetched once the note's own transaction commits.
+        for (note_id, base_url) in originals.drain(..) {
+            store_original(state, user_id, note_id, token, &base_url).await;
+        }
     }
 
     Ok(Import::Written {
@@ -466,6 +473,37 @@ async fn import_items(
         tags: tag_ids,
         picked,
     })
+}
+
+/// Store a picked photo's original bytes, keeping the preview if that fails.
+async fn store_original(
+    state: &AppState,
+    user_id: Uuid,
+    note_id: Uuid,
+    token: &str,
+    base_url: &str,
+) {
+    match state.photos.original(token, base_url).await {
+        Ok(original) => {
+            let stored = media::put(
+                &state.pool,
+                note_id,
+                user_id,
+                &original.content_type,
+                &original.bytes,
+                0,
+                0,
+            )
+            .await;
+            if let Err(error) = stored {
+                eprintln!("strands: could not store the original for {note_id}: {error}");
+            }
+        }
+        Err(PhotosError::MediaTooLarge) => eprintln!(
+            "strands: skipped the original for {note_id}: it exceeds the size cap"
+        ),
+        Err(error) => eprintln!("strands: skipped the original for {note_id}: {error}"),
+    }
 }
 
 /// The one strand captionless photos land in, created on first use.

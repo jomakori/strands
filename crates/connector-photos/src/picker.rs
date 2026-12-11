@@ -23,6 +23,12 @@ pub const MAX_THUMBNAIL_BYTES: usize = 512 * 1024;
 /// The size directive appended to a `baseUrl` to ask for a preview.
 const THUMBNAIL_REQUEST: &str = "w512-h512";
 
+/// The size directive that asks Google Photos for the original bytes.
+const ORIGINAL_REQUEST: &str = "d";
+
+/// The cap a stored original must respect, matching `note_media`'s check.
+pub const MAX_MEDIA_BYTES: usize = 25 * 1024 * 1024;
+
 /// A picker session: Google's id, the URL the user opens, and when it lapses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerSession {
@@ -72,6 +78,9 @@ pub enum PhotosError {
     /// Bytes we will not store, whatever the remote claimed its size was.
     #[error("the thumbnail exceeds the {MAX_THUMBNAIL_BYTES}-byte cap")]
     ThumbnailTooLarge,
+    /// An original we will not store, whatever the remote claimed its size was.
+    #[error("the original exceeds the {MAX_MEDIA_BYTES}-byte cap")]
+    MediaTooLarge,
     /// Network failure, a timeout, or an unexpected status.
     #[error("google photos request failed: {0}")]
     Transport(String),
@@ -109,6 +118,19 @@ pub trait PickerApi: Send + Sync {
         access_token: &'a str,
         base_url: &'a str,
     ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>>;
+
+    /// The original bytes for a picked item; a picker that serves none refuses.
+    fn original<'a>(
+        &'a self,
+        _access_token: &'a str,
+        _base_url: &'a str,
+    ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
+        Box::pin(async {
+            Err(PhotosError::Transport(
+                "this picker serves no originals".to_owned(),
+            ))
+        })
+    }
 }
 
 /// The picker that is wired when no client exists: it refuses rather than
@@ -156,6 +178,11 @@ fn unconfigured() -> PhotosError {
 /// The preview URL for a picked item, derived from its `baseUrl`.
 pub fn thumbnail_url(base_url: &str) -> String {
     format!("{base_url}={THUMBNAIL_REQUEST}")
+}
+
+/// The original-bytes URL for a picked item, derived from its `baseUrl`.
+pub fn original_url(base_url: &str) -> String {
+    format!("{base_url}={ORIGINAL_REQUEST}")
 }
 
 /// Dedupe key: the picker's media item id, so re-picking a photo adds no note.

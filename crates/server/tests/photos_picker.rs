@@ -62,6 +62,8 @@ struct ScriptState {
     /// Sessions whose `baseUrl`s are already dead, as if their 60 minutes had
     /// passed before the download. Google answers 403 to those.
     lapsed: Vec<usize>,
+    /// When set, every original download answers `MediaTooLarge`.
+    refuse_originals: bool,
 }
 
 impl FakePicker {
@@ -71,6 +73,7 @@ impl FakePicker {
                 picks,
                 sessions: 0,
                 lapsed: Vec::new(),
+                refuse_originals: false,
             }),
         })
     }
@@ -155,18 +158,40 @@ impl PickerApi for FakePicker {
             if base_url.contains("lapsed=true") {
                 return Err(PhotosError::Expired);
             }
-            let id = base_url
-                .rsplit('/')
-                .next()
-                .and_then(|tail| tail.split('?').next())
-                .unwrap_or("unknown")
-                .to_owned();
+            let id = media_id(base_url);
             Ok(Thumbnail {
                 content_type: "image/jpeg".to_owned(),
                 bytes: format!("jpeg-bytes-{id}").into_bytes(),
             })
         })
     }
+
+    fn original<'a>(
+        &'a self,
+        _access_token: &'a str,
+        base_url: &'a str,
+    ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
+        Box::pin(async move {
+            let refuse = {
+                let state = self.state.lock().expect("picker script");
+                state.refuse_originals
+            };
+            if refuse {
+                return Err(PhotosError::MediaTooLarge);
+            }
+            let id = media_id(base_url);
+            Ok(Thumbnail {
+                content_type: "image/jpeg".to_owned(),
+                bytes: format!("original-bytes-{id}").into_bytes(),
+            })
+        })
+    }
+}
+
+/// The media item id a scripted `baseUrl` carries.
+fn media_id(base_url: &str) -> &str {
+    let tail = base_url.rsplit('/').next().unwrap_or(base_url);
+    tail.split('?').next().unwrap_or(tail)
 }
 
 struct UnusedIdentity;
@@ -497,6 +522,28 @@ async fn three_picked_items_become_three_notes_with_durable_thumbnails() {
         3
     );
 
+    // The full-size bytes are the picker's original, one row per created note.
+    let stored: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT bytes FROM note_media WHERE user_id = $1")
+            .bind(user.id)
+            .fetch_all(&harness.pool)
+            .await
+            .expect("read originals");
+    let mut stored: Vec<String> = stored
+        .iter()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .collect();
+    stored.sort();
+    assert_eq!(
+        stored,
+        [
+            "original-bytes-item-a",
+            "original-bytes-item-b",
+            "original-bytes-item-c"
+        ],
+        "every note keeps its own original"
+    );
+
     // Restart: a second router, same pool, no memory of the import.
     let restarted = harness.restart();
     let mut seen = 0;
@@ -538,6 +585,52 @@ async fn three_picked_items_become_three_notes_with_durable_thumbnails() {
             .await,
         3
     );
+}
+
+#[tokio::test]
+async fn an_original_too_large_keeps_the_note_and_its_preview() {
+    let Some(harness) = Harness::connect(three_picks()).await else {
+        return;
+    };
+    harness.picker.state.lock().expect("script").refuse_originals = true;
+
+    let user = harness.user("erin").await;
+    harness.connect_photos(&user).await;
+
+    let session_id = harness.start_pick(&user).await;
+    let (status, body) = harness.poll(&user, &session_id).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    assert_eq!(body["state"], "imported");
+    assert_eq!(
+        body["notes_created"], 3,
+        "an oversized original never fails the import: {body}"
+    );
+
+    assert_eq!(harness.note_ids(&user).await.len(), 3);
+    assert_eq!(
+        harness
+            .count(&user, "SELECT count(*) FROM note_media WHERE user_id = $1")
+            .await,
+        0,
+        "nothing oversized is stored"
+    );
+    assert_eq!(
+        harness
+            .count(
+                &user,
+                "SELECT count(*) FROM note_thumbnails WHERE user_id = $1"
+            )
+            .await,
+        3,
+        "the preview is what the note keeps"
+    );
+
+    let notes = harness.note_ids(&user).await;
+    let (status, bytes) = harness
+        .thumbnail(&harness.app, &user, &notes[0].0.to_string())
+        .await;
+    assert_eq!(status, StatusCode::OK, "thumbnail still served");
+    assert!(String::from_utf8_lossy(&bytes).starts_with("jpeg-bytes-"));
 }
 
 #[tokio::test]
