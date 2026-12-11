@@ -6,8 +6,8 @@ use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 
 use crate::picker::{
-    MAX_THUMBNAIL_BYTES, PhotosError, PickedItem, PickerApi, PickerFuture, PickerSession,
-    SessionStatus, Thumbnail, thumbnail_url,
+    MAX_MEDIA_BYTES, MAX_THUMBNAIL_BYTES, PhotosError, PickedItem, PickerApi, PickerFuture,
+    PickerSession, SessionStatus, Thumbnail, original_url, thumbnail_url,
 };
 
 const API_BASE: &str = "https://photospicker.googleapis.com/v1";
@@ -197,6 +197,49 @@ impl PickerApi for GooglePicker {
                 .map_err(|_| PhotosError::Transport("downloading a thumbnail".to_owned()))?;
             if bytes.len() > MAX_THUMBNAIL_BYTES {
                 return Err(PhotosError::ThumbnailTooLarge);
+            }
+            Ok(Thumbnail {
+                content_type,
+                bytes: bytes.to_vec(),
+            })
+        })
+    }
+
+    fn original<'a>(
+        &'a self,
+        access_token: &'a str,
+        base_url: &'a str,
+    ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
+        Box::pin(async move {
+            let response = self
+                .client
+                .get(original_url(base_url))
+                .bearer_auth(access_token)
+                .send()
+                .await
+                .map_err(|_| PhotosError::Transport("downloading an original".to_owned()))?;
+            let response = match response.status() {
+                StatusCode::OK => response,
+                StatusCode::UNAUTHORIZED => {
+                    return Err(PhotosError::Refused(
+                        "google rejected the token for this original".to_owned(),
+                    ));
+                }
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE => {
+                    return Err(PhotosError::Expired);
+                }
+                status => return Err(refused(status, "downloading an original")),
+            };
+            if response.content_length().unwrap_or_default() > MAX_MEDIA_BYTES as u64 {
+                return Err(PhotosError::MediaTooLarge);
+            }
+            let content_type = image_content_type(&response);
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|_| PhotosError::Transport("downloading an original".to_owned()))?;
+            if bytes.len() > MAX_MEDIA_BYTES {
+                return Err(PhotosError::MediaTooLarge);
             }
             Ok(Thumbnail {
                 content_type,

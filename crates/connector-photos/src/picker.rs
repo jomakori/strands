@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 
 /// The one scope the Picker API grants: items the user picked, nothing else.
 pub const PHOTOS_SCOPE: &str = "https://www.googleapis.com/auth/photospicker.mediaitems.readonly";
@@ -22,6 +22,12 @@ pub const MAX_THUMBNAIL_BYTES: usize = 512 * 1024;
 
 /// The size directive appended to a `baseUrl` to ask for a preview.
 const THUMBNAIL_REQUEST: &str = "w512-h512";
+
+/// The size directive that asks Google Photos for the original bytes.
+const ORIGINAL_REQUEST: &str = "d";
+
+/// The cap a stored original must respect, matching `note_media`'s check.
+pub const MAX_MEDIA_BYTES: usize = 25 * 1024 * 1024;
 
 /// A picker session: Google's id, the URL the user opens, and when it lapses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +78,9 @@ pub enum PhotosError {
     /// Bytes we will not store, whatever the remote claimed its size was.
     #[error("the thumbnail exceeds the {MAX_THUMBNAIL_BYTES}-byte cap")]
     ThumbnailTooLarge,
+    /// An original we will not store, whatever the remote claimed its size was.
+    #[error("the original exceeds the {MAX_MEDIA_BYTES}-byte cap")]
+    MediaTooLarge,
     /// Network failure, a timeout, or an unexpected status.
     #[error("google photos request failed: {0}")]
     Transport(String),
@@ -109,6 +118,19 @@ pub trait PickerApi: Send + Sync {
         access_token: &'a str,
         base_url: &'a str,
     ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>>;
+
+    /// The original bytes for a picked item; a picker that serves none refuses.
+    fn original<'a>(
+        &'a self,
+        _access_token: &'a str,
+        _base_url: &'a str,
+    ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
+        Box::pin(async {
+            Err(PhotosError::Transport(
+                "this picker serves no originals".to_owned(),
+            ))
+        })
+    }
 }
 
 /// The picker that is wired when no client exists: it refuses rather than
@@ -158,17 +180,22 @@ pub fn thumbnail_url(base_url: &str) -> String {
     format!("{base_url}={THUMBNAIL_REQUEST}")
 }
 
+/// The original-bytes URL for a picked item, derived from its `baseUrl`.
+pub fn original_url(base_url: &str) -> String {
+    format!("{base_url}={ORIGINAL_REQUEST}")
+}
+
 /// Dedupe key: the picker's media item id, so re-picking a photo adds no note.
 pub fn dedupe_key(item: &PickedItem) -> String {
     format!("photo:item:{}", item.id)
 }
 
-/// Tag hint: the caption when there is one, else the time of day it was taken.
-pub fn tag_hint(item: &PickedItem) -> String {
-    match caption(item) {
-        Some(caption) => caption.to_owned(),
-        None => time_of_day(item.create_time).to_owned(),
-    }
+/// Tag hint: the caption, or nothing.
+///
+/// A photo Google gives us no caption for gets no invented label — the importer
+/// files it under its single `Photos` strand instead of guessing from the hour.
+pub fn tag_hint(item: &PickedItem) -> Option<&str> {
+    caption(item)
 }
 
 /// Note body: the caption, or a plain description, plus where it came from.
@@ -189,16 +216,6 @@ fn caption(item: &PickedItem) -> Option<&str> {
         .as_deref()
         .map(str::trim)
         .filter(|caption| !caption.is_empty())
-}
-
-fn time_of_day(at: Option<DateTime<Utc>>) -> &'static str {
-    match at.map(|moment| moment.hour()) {
-        Some(5..=11) => "Morning",
-        Some(12..=16) => "Afternoon",
-        Some(17..=21) => "Evening",
-        Some(_) => "Night",
-        None => "Photos",
-    }
 }
 
 #[cfg(test)]
@@ -227,16 +244,15 @@ mod tests {
     fn caption_wins_the_tag_hint() {
         assert_eq!(
             tag_hint(&item(Some("Lisbon tram"), Some(14))),
-            "Lisbon tram"
+            Some("Lisbon tram")
         );
     }
 
     #[test]
-    fn a_blank_caption_falls_back_to_the_hour() {
-        assert_eq!(tag_hint(&item(Some("   "), Some(14))), "Afternoon");
-        assert_eq!(tag_hint(&item(None, Some(7))), "Morning");
-        assert_eq!(tag_hint(&item(None, Some(2))), "Night");
-        assert_eq!(tag_hint(&item(None, None)), "Photos");
+    fn a_captionless_photo_has_no_tag_hint() {
+        assert_eq!(tag_hint(&item(Some("   "), Some(14))), None);
+        assert_eq!(tag_hint(&item(None, Some(7))), None);
+        assert_eq!(tag_hint(&item(None, None)), None);
     }
 
     #[test]

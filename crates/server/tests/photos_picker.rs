@@ -62,6 +62,8 @@ struct ScriptState {
     /// Sessions whose `baseUrl`s are already dead, as if their 60 minutes had
     /// passed before the download. Google answers 403 to those.
     lapsed: Vec<usize>,
+    /// When set, every original download answers `MediaTooLarge`.
+    refuse_originals: bool,
 }
 
 impl FakePicker {
@@ -71,6 +73,7 @@ impl FakePicker {
                 picks,
                 sessions: 0,
                 lapsed: Vec::new(),
+                refuse_originals: false,
             }),
         })
     }
@@ -155,18 +158,40 @@ impl PickerApi for FakePicker {
             if base_url.contains("lapsed=true") {
                 return Err(PhotosError::Expired);
             }
-            let id = base_url
-                .rsplit('/')
-                .next()
-                .and_then(|tail| tail.split('?').next())
-                .unwrap_or("unknown")
-                .to_owned();
+            let id = media_id(base_url);
             Ok(Thumbnail {
                 content_type: "image/jpeg".to_owned(),
                 bytes: format!("jpeg-bytes-{id}").into_bytes(),
             })
         })
     }
+
+    fn original<'a>(
+        &'a self,
+        _access_token: &'a str,
+        base_url: &'a str,
+    ) -> PickerFuture<'a, Result<Thumbnail, PhotosError>> {
+        Box::pin(async move {
+            let refuse = {
+                let state = self.state.lock().expect("picker script");
+                state.refuse_originals
+            };
+            if refuse {
+                return Err(PhotosError::MediaTooLarge);
+            }
+            let id = media_id(base_url);
+            Ok(Thumbnail {
+                content_type: "image/jpeg".to_owned(),
+                bytes: format!("original-bytes-{id}").into_bytes(),
+            })
+        })
+    }
+}
+
+/// The media item id a scripted `baseUrl` carries.
+fn media_id(base_url: &str) -> &str {
+    let tail = base_url.rsplit('/').next().unwrap_or(base_url);
+    tail.split('?').next().unwrap_or(tail)
 }
 
 struct UnusedIdentity;
@@ -497,6 +522,28 @@ async fn three_picked_items_become_three_notes_with_durable_thumbnails() {
         3
     );
 
+    // The full-size bytes are the picker's original, one row per created note.
+    let stored: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT bytes FROM note_media WHERE user_id = $1")
+            .bind(user.id)
+            .fetch_all(&harness.pool)
+            .await
+            .expect("read originals");
+    let mut stored: Vec<String> = stored
+        .iter()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .collect();
+    stored.sort();
+    assert_eq!(
+        stored,
+        [
+            "original-bytes-item-a",
+            "original-bytes-item-b",
+            "original-bytes-item-c"
+        ],
+        "every note keeps its own original"
+    );
+
     // Restart: a second router, same pool, no memory of the import.
     let restarted = harness.restart();
     let mut seen = 0;
@@ -538,6 +585,57 @@ async fn three_picked_items_become_three_notes_with_durable_thumbnails() {
             .await,
         3
     );
+}
+
+#[tokio::test]
+async fn an_original_too_large_keeps_the_note_and_its_preview() {
+    let Some(harness) = Harness::connect(three_picks()).await else {
+        return;
+    };
+    harness
+        .picker
+        .state
+        .lock()
+        .expect("script")
+        .refuse_originals = true;
+
+    let user = harness.user("erin").await;
+    harness.connect_photos(&user).await;
+
+    let session_id = harness.start_pick(&user).await;
+    let (status, body) = harness.poll(&user, &session_id).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    assert_eq!(body["state"], "imported");
+    assert_eq!(
+        body["notes_created"], 3,
+        "an oversized original never fails the import: {body}"
+    );
+
+    assert_eq!(harness.note_ids(&user).await.len(), 3);
+    assert_eq!(
+        harness
+            .count(&user, "SELECT count(*) FROM note_media WHERE user_id = $1")
+            .await,
+        0,
+        "nothing oversized is stored"
+    );
+    assert_eq!(
+        harness
+            .count(
+                &user,
+                "SELECT count(*) FROM note_thumbnails WHERE user_id = $1"
+            )
+            .await,
+        3,
+        "the preview is what the note keeps"
+    );
+
+    let notes = harness.note_ids(&user).await;
+    let (status, bytes) = harness
+        .thumbnail(&harness.app, &user, &notes[0].0.to_string())
+        .await;
+    assert_eq!(status, StatusCode::OK, "thumbnail still served");
+    assert!(String::from_utf8_lossy(&bytes).starts_with("jpeg-bytes-"));
 }
 
 #[tokio::test]
@@ -626,6 +724,68 @@ async fn a_lapsed_download_url_recovers_through_a_new_session() {
     assert_eq!(done["state"], "imported");
     assert_eq!(done["notes_created"], 3);
     assert_eq!(harness.note_ids(&user).await.len(), 3);
+}
+
+/// An abandoned pick is retired, never revived: a `pending` session past its own
+/// window is neither handed out as a successor nor left pending forever.
+#[tokio::test]
+async fn a_stale_pending_pick_is_retired_not_revived() {
+    let Some(harness) = Harness::connect(three_picks()).await else {
+        return;
+    };
+    let user = harness.user("frank").await;
+    harness.connect_photos(&user).await;
+
+    // Two picks opened in a row and then walked away from, as a double-click
+    // leaves them: both still `pending`, both past their own window.
+    let abandoned = harness.start_pick(&user).await;
+    let also_abandoned = harness.start_pick(&user).await;
+    assert_ne!(abandoned, also_abandoned, "two picks are two sessions");
+    sqlx::query(
+        "UPDATE photo_picker_sessions SET expires_at = now() - interval '1 minute' \
+          WHERE user_id = $1 AND session_id IN ($2, $3)",
+    )
+    .bind(user.id)
+    .bind(&abandoned)
+    .bind(&also_abandoned)
+    .execute(&harness.pool)
+    .await
+    .expect("lapse both picks");
+
+    // Polling the first rotates to a live session, not to the other dead one.
+    let (status, body) = harness.poll(&user, &abandoned).await;
+    assert_eq!(status, StatusCode::OK, "stale poll: {body}");
+    assert_eq!(body["state"], "expired");
+    let replacement = body["session"]["session_id"]
+        .as_str()
+        .expect("the poll hands back a replacement")
+        .to_owned();
+    assert_ne!(replacement, abandoned, "a lapsed pick is not reused");
+    assert_ne!(
+        replacement, also_abandoned,
+        "a lapsed pending pick is never the successor: {body}"
+    );
+
+    // Both abandoned rows are retired, and nothing was imported by them.
+    let states: Vec<(String, String)> = sqlx::query_as(
+        "SELECT session_id, state FROM photo_picker_sessions \
+          WHERE user_id = $1 AND session_id <> $2",
+    )
+    .bind(user.id)
+    .bind(&replacement)
+    .fetch_all(&harness.pool)
+    .await
+    .expect("read session states");
+    assert_eq!(states.len(), 2, "{states:?}");
+    assert!(
+        states.iter().all(|(_, state)| state == "expired"),
+        "an abandoned pick is retired, not left pending: {states:?}"
+    );
+    assert_eq!(
+        harness.note_ids(&user).await.len(),
+        0,
+        "an abandoned pick imports nothing"
+    );
 }
 
 #[tokio::test]
