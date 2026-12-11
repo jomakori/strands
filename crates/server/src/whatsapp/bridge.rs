@@ -388,6 +388,18 @@ pub trait WhatsAppSession: Send + Sync {
     /// Ask the phone for anything new (newest messages, missed while offline).
     fn sync(&self) -> BoxFuture<'_, Result<(), WhatsAppError>>;
 
+    /// Ask the phone to issue a pair code for `phone`, digits only.
+    ///
+    /// Runs on the session already open for this account: rebuilding the client
+    /// per request would drop every other account's link.
+    fn pair_with_phone(&self, phone: String) -> BoxFuture<'_, Result<(), WhatsAppError>>;
+
+    /// The pair-code refusal the transport last reported, until a code arrives.
+    ///
+    /// A refusal is not a stored error: it only exists while the user is looking
+    /// at the pairing screen, and that screen has to say why no code is coming.
+    fn pair_refusal(&self) -> Option<String>;
+
     /// Unlink the device on the phone side and drop the local session.
     fn unlink(&self) -> BoxFuture<'_, Result<(), WhatsAppError>>;
 

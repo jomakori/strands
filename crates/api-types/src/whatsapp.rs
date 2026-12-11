@@ -80,6 +80,17 @@ pub struct WhatsAppAddChat {
     pub display_name: Option<String>,
 }
 
+/// `POST /api/v1/whatsapp/pair`.
+///
+/// Pairing by code needs a phone number; the body may name it, so the number is
+/// no longer fixed at start-up. An absent or blank `phone` keeps whatever the
+/// deploy configured, which is what a bodyless `POST` sends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppPairRequest {
+    #[serde(default)]
+    pub phone: Option<String>,
+}
+
 /// `PUT /api/v1/whatsapp/allowlist`.
 ///
 /// Replaces the whole list: the client sends the chats it wants, and anything

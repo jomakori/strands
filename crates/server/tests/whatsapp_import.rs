@@ -39,6 +39,8 @@ struct FakeSession {
     state: Mutex<LinkState>,
     chats: Mutex<Vec<ChatSummary>>,
     buffer: Mutex<Vec<BufferedMessage>>,
+    /// The number this client was built for, then the one a request named.
+    pair_phone: Mutex<Option<String>>,
 }
 
 impl FakeSession {
@@ -47,7 +49,14 @@ impl FakeSession {
             state: Mutex::new(LinkState::Linked),
             chats: Mutex::new(Vec::new()),
             buffer: Mutex::new(Vec::new()),
+            pair_phone: Mutex::new(None),
         }
+    }
+
+    /// The number pairing is working with: the configured one until a request
+    /// supplied another.
+    fn paired_with(&self) -> Option<String> {
+        self.pair_phone.lock().expect("pair phone lock").clone()
     }
 
     fn push(&self, messages: Vec<BufferedMessage>) {
@@ -84,6 +93,17 @@ impl WhatsAppSession for FakeSession {
         Box::pin(async { Ok(()) })
     }
 
+    fn pair_with_phone(&self, phone: String) -> BoxFuture<'_, Result<(), WhatsAppError>> {
+        Box::pin(async {
+            *self.pair_phone.lock().expect("pair phone lock") = Some(phone);
+            Ok(())
+        })
+    }
+
+    fn pair_refusal(&self) -> Option<String> {
+        None
+    }
+
     fn unlink(&self) -> BoxFuture<'_, Result<(), WhatsAppError>> {
         Box::pin(async {
             *self.state.lock().expect("state lock") = LinkState::Unlinked;
@@ -99,13 +119,20 @@ impl WhatsAppSession for FakeSession {
 /// Hands every account the same fake session, keyed by user.
 struct FakeFactory {
     sessions: Mutex<HashMap<UserId, Arc<FakeSession>>>,
+    /// The number a client is built to pair with, as the deploy configures it.
+    configured: Mutex<Option<String>>,
 }
 
 impl FakeFactory {
     fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            configured: Mutex::new(None),
         }
+    }
+
+    fn configure(&self, number: &str) {
+        *self.configured.lock().expect("factory lock") = Some(number.to_owned());
     }
 
     fn session(&self, user_id: UserId) -> Arc<FakeSession> {
@@ -125,6 +152,15 @@ impl SessionFactory for FakeFactory {
         _restore: Option<Vec<u8>>,
     ) -> BoxFuture<'_, Result<Arc<dyn WhatsAppSession>, WhatsAppError>> {
         let session = self.session(user_id);
+        // A client is built for the configured number, the way the live factory
+        // passes it to `with_pair_code`.
+        let configured = self.configured.lock().expect("factory lock").clone();
+        {
+            let mut pair_phone = session.pair_phone.lock().expect("pair phone lock");
+            if pair_phone.is_none() {
+                *pair_phone = configured;
+            }
+        }
         // Opening a session is how a retry starts: a fresh client is live, so a
         // previously failed one comes back healthy.
         {
@@ -267,6 +303,23 @@ impl Harness {
             .uri("/api/v1/whatsapp/pair")
             .header(header::COOKIE, &user.cookie)
             .body(Body::empty())
+            .expect("build pair request");
+        self.app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router response")
+            .status()
+    }
+
+    /// Press the row's action with a number in the body.
+    async fn pair_with_body(&self, user: &User, body: &str) -> StatusCode {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/whatsapp/pair")
+            .header(header::COOKIE, &user.cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
             .expect("build pair request");
         self.app
             .clone()
@@ -671,6 +724,66 @@ async fn a_failed_bridge_marks_the_row_and_retry_recovers_it() {
     .expect("read connector row");
     assert_eq!(row_status, "connected");
     assert!(row_error.is_none(), "a recovered link clears the error");
+}
+
+#[tokio::test]
+async fn a_pair_request_without_a_phone_keeps_the_configured_number() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    harness.factory.configure("15551230000");
+    let session = harness.open_session(&user).await;
+
+    assert_eq!(harness.pair(&user).await, StatusCode::OK);
+    assert_eq!(
+        session.paired_with().as_deref(),
+        Some("15551230000"),
+        "a bodyless request pairs with the number the deploy configured"
+    );
+}
+
+#[tokio::test]
+async fn a_pair_request_pairs_with_the_number_it_names() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    harness.factory.configure("15551230000");
+    let session = harness.open_session(&user).await;
+
+    assert_eq!(
+        harness
+            .pair_with_body(&user, r#"{"phone": "+1 (612) 555-0100"}"#)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        session.paired_with().as_deref(),
+        Some("16125550100"),
+        "the number in the body wins, in digits"
+    );
+}
+
+#[tokio::test]
+async fn a_pair_request_refuses_a_number_that_is_not_one() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    harness.factory.configure("15551230000");
+    let session = harness.open_session(&user).await;
+
+    assert_eq!(
+        harness.pair_with_body(&user, r#"{"phone": "abc"}"#).await,
+        StatusCode::BAD_REQUEST,
+        "a number that cannot be dialled is the caller's mistake"
+    );
+    assert_eq!(
+        session.paired_with().as_deref(),
+        Some("15551230000"),
+        "a refused number leaves the pairing alone"
+    );
 }
 
 #[tokio::test]
