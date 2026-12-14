@@ -242,20 +242,39 @@ test.describe("whatsapp conversation picker", () => {
     await expect(page.locator('[data-testid="wa-chat-import"]')).toBeDisabled();
   });
 
+  test("an empty allowlist lists chats, needs a pick, then enables import", async ({ page }) => {
+    const unpicked = chats.map((row) => ({ ...row, allowed: false }));
+    await stubApi(page, { rows: () => unpicked });
+    await openPicker(page);
+
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveCount(2);
+    await expect(page.locator('[data-testid="wa-chat-row"][aria-checked="true"]')).toHaveCount(0);
+    await expect(page.locator("#import-summary")).toHaveText("Nothing selected yet");
+    await expect(page.locator('[data-testid="wa-chat-import"]')).toBeDisabled();
+
+    await page.locator(`[data-testid="wa-chat-row"][data-jid="${JID_GROUP}"]`).click();
+
+    await expect(
+      page.locator(`[data-testid="wa-chat-row"][data-jid="${JID_GROUP}"]`),
+    ).toHaveAttribute("aria-checked", "true");
+    await expect(page.locator("#import-summary")).toHaveText("Import 1 conversation");
+    await expect(page.locator('[data-testid="wa-chat-import"]')).toBeEnabled();
+  });
+
   test("captures the picker at desktop and phone widths", async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-1440", "one capture set, both widths in it");
     await stubApi(page);
-    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.setViewportSize({ width: 1440, height: 1000 });
     await openPicker(page);
     await page.screenshot({
-      path: "captures/whatsapp-picker-1280.png",
+      path: "captures/whatsapp-choose-chats.png",
       fullPage: true,
     });
 
-    await page.setViewportSize({ width: 390, height: 844 });
+    await page.setViewportSize({ width: 360, height: 800 });
     await page.locator('[data-testid="wa-chat-row"]').first().scrollIntoViewIfNeeded();
     await page.screenshot({
-      path: "captures/whatsapp-picker-390.png",
+      path: "captures/whatsapp-choose-chats-mobile.png",
       fullPage: true,
     });
   });

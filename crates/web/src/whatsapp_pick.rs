@@ -379,17 +379,20 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
 
             if let Some(result) = report() {
                 div { class: "import-result", role: "status", "aria-live": "polite", "data-testid": "wa-import-result",
-                    p {
-                        "Imported {result.chats_imported} · skipped {result.chats_skipped} · notes {result.notes_created} · media skipped {result.media_skipped}."
-                    }
                     if result.allowlist_empty {
-                        p { class: "sub", "Nothing is picked yet, so there was nothing to import." }
+                        p { class: "sub", "Pick the chats to import first." }
+                    } else {
+                        p {
+                            "Imported {result.chats_imported} · skipped {result.chats_skipped} · notes {result.notes_created} · media skipped {result.media_skipped}."
+                        }
                     }
                 }
             }
 
             footer { class: "import-footer whatsapp-picker-footer",
-                p { class: "import-summary", id: "import-summary", "aria-live": "polite", "Import {ticked} {plural(ticked)}" }
+                p { class: "import-summary", id: "import-summary", "aria-live": "polite",
+                    if ticked == 0 { "Nothing selected yet" } else { "Import {ticked} {plural(ticked)}" }
+                }
                 button {
                     class: "button button-primary",
                     r#type: "button",

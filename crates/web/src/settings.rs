@@ -30,13 +30,15 @@ use crate::state::{self, EmptyNotice, RetryNotice, Skeleton};
 /// settings tab is not a request stream.
 const WHATSAPP_POLL: u32 = 2_000;
 
-/// What a sync that had chats to look at reports: counts, plus the attachments
-/// it had to skip. Zero-chat syncs never reach this — they answer with the reason
-/// the picker is empty instead (A3).
+/// What a sync reports: counts, plus the attachments it had to skip. An empty
+/// allowlist asks for a pick instead of narrating a skip count.
 fn imported_line(report: &WhatsAppImportReport) -> String {
+    if report.allowlist_empty {
+        return "Pick the chats to import first.".to_owned();
+    }
     let mut line = format!(
-        "Imported {} notes from {} chats ({} chats not allowed).",
-        report.notes_created, report.chats_imported, report.chats_skipped
+        "Imported {} notes from {} chats.",
+        report.notes_created, report.chats_imported
     );
     if report.media_skipped > 0 {
         line.push_str(&format!(
