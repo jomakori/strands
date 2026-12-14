@@ -205,6 +205,7 @@ fn app(pool: &PgPool, hold: Arc<Hold>) -> Router {
 }
 
 struct TestUser {
+    id: Uuid,
     cookie: String,
 }
 
@@ -226,6 +227,7 @@ async fn user(pool: &PgPool, label: &str) -> TestUser {
         .await
         .expect("insert test session");
     TestUser {
+        id: user_id,
         cookie: format!("strands_session={session_id}"),
     }
 }
@@ -559,4 +561,147 @@ async fn latest_returns_the_newest_job_and_ignores_other_users() {
     // And the job itself does not leak either.
     let (status, _) = get(&app, &other, &job_path(second)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A job header is read from one snapshot, so a poll taken while an item is
+/// landing sees either the old counters or the new ones -- never `done = 2`
+/// beside `imported = 1`.
+///
+/// The rig holds `job_phases` under an exclusive lock and leaves a completion
+/// uncommitted. The header read has to read `jobs` first and then wait on
+/// `job_phases`; only then does the completion commit, landing inside the gap
+/// between the two reads. The lock is table-wide, so hold it briefly (about 1s max).
+#[tokio::test]
+async fn a_job_header_never_mixes_counters_from_two_snapshots() {
+    use strands_core::{JobKind, JobPhase, JobPhaseState, JobState};
+
+    let Some(pool) = common::connect("import_jobs").await else {
+        return;
+    };
+    let user = user(&pool, "snapshot").await;
+
+    // Seed a job that already landed item-1: imported = 1, import phase done = 1.
+    let job_id = Uuid::new_v4();
+    let mut seed = pool.begin().await.expect("begin seed");
+    sqlx::query(
+        "INSERT INTO jobs (id, user_id, kind, payload, state, connector, container, imported) \
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6, 'Test Container', 1)",
+    )
+    .bind(job_id)
+    .bind(user.id)
+    .bind(JobKind::Import)
+    .bind(
+        json!({ "item_keys": ["item-1", "item-2", "item-3"], "container": "Test Container" })
+            .to_string(),
+    )
+    .bind(JobState::Running)
+    .bind(CONNECTOR)
+    .execute(&mut *seed)
+    .await
+    .expect("insert job");
+
+    let phases = [
+        (
+            JobPhase::Connect,
+            JobPhaseState::Completed,
+            0i32,
+            0i32,
+            0i32,
+        ),
+        (JobPhase::Import, JobPhaseState::Running, 1i32, 3i32, 1i32),
+        (
+            JobPhase::Summarize,
+            JobPhaseState::Pending,
+            0i32,
+            0i32,
+            2i32,
+        ),
+    ];
+    for (phase, state, done, total, position) in phases {
+        sqlx::query(
+            "INSERT INTO job_phases (id, job_id, user_id, phase, state, done, total, position) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(job_id)
+        .bind(user.id)
+        .bind(phase)
+        .bind(state)
+        .bind(done)
+        .bind(total)
+        .bind(position)
+        .execute(&mut *seed)
+        .await
+        .expect("insert phase");
+    }
+    seed.commit().await.expect("commit seed");
+
+    // The next item lands: imported = 2 and import phase done = 2, uncommitted
+    // while the header read is in flight.
+    let mut landing = pool.begin().await.expect("begin landing");
+    sqlx::query("LOCK TABLE job_phases IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *landing)
+        .await
+        .expect("lock job_phases");
+    sqlx::query("UPDATE jobs SET imported = 2 WHERE id = $1")
+        .bind(job_id)
+        .execute(&mut *landing)
+        .await
+        .expect("bump imported");
+    sqlx::query("UPDATE job_phases SET done = 2 WHERE job_id = $1 AND phase = $2")
+        .bind(job_id)
+        .bind(JobPhase::Import)
+        .execute(&mut *landing)
+        .await
+        .expect("bump done");
+
+    // The reader gets its own single-connection pool so its pid is identifiable.
+    let reader_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+        .await
+        .expect("connect reader pool");
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&reader_pool)
+        .await
+        .expect("reader backend pid");
+    let reader_app = app(&reader_pool, Arc::new(Hold::default()));
+    let path = job_path(job_id);
+    let reader = tokio::spawn(async move { get(&reader_app, &user, &path).await });
+
+    // Wait until this reader is blocked on `job_phases`; it has then read
+    // the old `imported` counter, so committing now lands in the gap.
+    let mut spins = 0;
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l \
+             JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE NOT l.granted AND l.relation = 'job_phases'::regclass \
+               AND l.pid = $1 AND a.query LIKE '%FROM job_phases%'",
+        )
+        .bind(reader_pid)
+        .fetch_one(&pool)
+        .await
+        .expect("read pg_locks");
+        if waiting > 0 {
+            break;
+        }
+        spins += 1;
+        assert!(spins < 200, "the header read never waited on job_phases");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    landing.commit().await.expect("commit the landing");
+
+    let (status, header) = reader.await.expect("header read task");
+    assert_eq!(status, StatusCode::OK, "{header}");
+    assert_eq!(
+        header["imported"], 1,
+        "rig did not straddle the commit: {header}"
+    );
+    assert_eq!(header["phases"][1]["done"], 1, "{header}");
+    assert_eq!(
+        header["imported"], header["phases"][1]["done"],
+        "a header read mixed two snapshots: {header}"
+    );
 }
