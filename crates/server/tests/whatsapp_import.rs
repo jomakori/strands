@@ -892,6 +892,75 @@ async fn allowlist_empty_flag_is_true_only_when_the_allowlist_is_truly_empty() {
 }
 
 #[tokio::test]
+async fn allowlist_put_then_get_returns_the_same_set() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let _session = harness.open_session(&user).await;
+
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED, OTHER]).await,
+        StatusCode::OK
+    );
+    let (status, body) = harness.status(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut listed = body.allowlist.clone();
+    listed.sort();
+    let mut expected = vec![ALLOWED.to_owned(), OTHER.to_owned()];
+    expected.sort();
+    assert_eq!(listed, expected, "PUT then GET keeps both jids");
+
+    assert_eq!(harness.set_allowlist(&user, &[OTHER]).await, StatusCode::OK);
+    let (_, body) = harness.status(&user).await;
+    assert_eq!(body.allowlist, vec![OTHER.to_owned()]);
+
+    assert_eq!(harness.set_allowlist(&user, &[]).await, StatusCode::OK);
+    let (_, body) = harness.status(&user).await;
+    assert!(body.allowlist.is_empty());
+}
+
+#[tokio::test]
+async fn two_chat_selection_imports_only_those_chats() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+    let unpicked = "15550300@s.whatsapp.net";
+
+    session.push(vec![
+        message(ALLOWED, "P1", "picked direct", 20),
+        message(OTHER, "P2", "picked other", 21),
+        message(unpicked, "P3", "never picked", 22),
+    ]);
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED, OTHER]).await,
+        StatusCode::OK
+    );
+
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK, "import failed: {report:?}");
+    assert_eq!(report.chats_imported, 2);
+    assert_eq!(report.chats_skipped, 1);
+    assert_eq!(report.notes_created, 2);
+    assert!(!report.allowlist_empty);
+
+    let bodies: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM notes WHERE user_id = $1 AND dedupe_key LIKE 'whatsapp:%' ORDER BY body",
+    )
+    .bind(user.id)
+    .fetch_all(&harness.pool)
+    .await
+    .expect("read imported notes");
+    assert_eq!(
+        bodies,
+        vec!["picked direct".to_owned(), "picked other".to_owned()],
+        "only the two selected chats' messages were written"
+    );
+}
+
+#[tokio::test]
 async fn status_lists_every_chat_with_member_count_even_when_the_allowlist_is_empty() {
     let Some(harness) = Harness::connect().await else {
         return;
