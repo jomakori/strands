@@ -352,6 +352,10 @@ pub fn add_strand(tags: &mut Vec<Tag>, strand: &Strand) {
         title: strand.title.clone(),
         age_minutes: 0,
         thumb_note_id: None,
+        // A capture is written before any mention resolves, so its card starts
+        // without chips; the tag re-read fills them in.
+        places: Vec::new(),
+        unresolved: Vec::new(),
     };
 
     let at = tags

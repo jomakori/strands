@@ -76,6 +76,9 @@ pub fn valid_coord(lat: f64, lng: f64) -> bool {
         && (-180.0..=180.0).contains(&lng)
 }
 
+/// One `places` row: identity, label, address and coordinates.
+pub(crate) type PlaceRow = (Uuid, String, Option<String>, Option<f64>, Option<f64>);
+
 /// `geocode_cache` columns read back in one shot.
 type CacheRow = (
     bool,
@@ -334,7 +337,7 @@ pub async fn place_detail(
     user: CurrentUser,
     Path(place_id): Path<Uuid>,
 ) -> Result<Json<PlaceDetail>, AppError> {
-    let row: Option<(Uuid, String, Option<String>, Option<f64>, Option<f64>)> = sqlx::query_as(
+    let row: Option<PlaceRow> = sqlx::query_as(
         "SELECT id, name, address, lat, lng FROM places WHERE id = $1 AND user_id = $2",
     )
     .bind(place_id)

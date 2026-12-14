@@ -32,9 +32,10 @@ pub struct ThreadDetail {
     pub title: String,
     pub source_count: i32,
     pub updated_at: DateTime<Utc>,
-    /// Places resolved and linked to any note in this thread.
+    /// Places resolved and linked to any note in this thread, with the
+    /// coordinates the place sheet shows.
     #[serde(default)]
-    pub linked_places: Vec<crate::places::LinkedPlace>,
+    pub places: Vec<crate::places::LinkedPlace>,
     /// Place names mentioned as `[[Place Name]]` but not yet resolved.
     #[serde(default)]
     pub unresolved_mentions: Vec<String>,
@@ -82,6 +83,8 @@ mod tests {
             source_count: 2,
             updated_at: Utc::now(),
             thumb_note_id: Some(Uuid::nil()),
+            places: Vec::new(),
+            unresolved_mentions: Vec::new(),
         };
         let json = serde_json::to_string(&summary).expect("serialize");
         let back: ThreadSummary = serde_json::from_str(&json).expect("deserialize");

@@ -133,8 +133,9 @@ pub struct LinkedPlace {
     pub address: Option<String>,
     pub lat: Option<f64>,
     pub lng: Option<f64>,
-    /// Link state: "resolved" (exists in note_places) or "unresolved" (pending text mention).
-    pub link_state: String,
+    /// Where the link stands: `resolved` once the mention points at a place row
+    /// in `note_places`, `unresolved` while it is still a pending text mention.
+    pub link_state: crate::gmaps::PlaceEnrichment,
 }
 
 /// Result of resolving text mention candidates.

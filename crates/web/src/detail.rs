@@ -247,13 +247,19 @@ fn focused_thread_id() -> Option<String> {
     entry.get_attribute("data-thread-id")
 }
 
+/// The coordinate line a place sheet prints: four decimals, so one chip pins a
+/// block while a whole float would read as noise.
+fn coordinates(lat: f64, lng: f64) -> String {
+    format!("{lat:.4}, {lng:.4}")
+}
+
 /// One collapsible thread entry: a summary row that toggles its path segments.
 /// Starts expanded so the stack's segments are visible without interaction, and stays
 /// collapsible so a crowded stack can be narrowed by hand.
 #[component]
 fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Element {
     let mut open = use_signal(|| true);
-    let mut viewer = use_signal(|| false);
+    let viewer = use_signal(|| false);
     use_focus_trap(viewer, "media-viewer");
     // The place sheet is the other end of the link: a chip here opens the place and shows
     // which strands mention it, so the relation reads in both directions.
@@ -262,7 +268,10 @@ fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Eleme
     use_focus_trap(place_open, "place-sheet");
     let place = use_resource(move || async move {
         match place_id() {
-            Some(id) => Uuid::parse_str(&id).ok().map(api::place_detail),
+            Some(id) => match Uuid::parse_str(&id) {
+                Ok(id) => Some(api::place_detail(id).await),
+                Err(_) => None,
+            },
             None => None,
         }
     });
@@ -425,7 +434,7 @@ fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Eleme
                             }
                             if let (Some(lat), Some(lng)) = (detail.lat, detail.lng) {
                                 p { class: "sheet__snippet", "data-testid": "place-coords",
-                                    "{format!(\"{lat:.4}, {lng:.4}\")}"
+                                    "{coordinates(lat, lng)}"
                                 }
                             }
                             span { class: "sheet__tag", "Mentioned in" }

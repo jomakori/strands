@@ -18,8 +18,8 @@ use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use strands_api_types::{
-    CategorySummary, LinkedPlace, NewTag, NewThread, Profile, TagDetail, TagSummary, ThreadDetail,
-    ThreadSummary,
+    CategorySummary, LinkedPlace, NewTag, NewThread, PlaceEnrichment, Profile, TagDetail,
+    TagSummary, ThreadDetail, ThreadSummary,
 };
 use strands_core::{Note, NoteKind, Source, Tag};
 use uuid::Uuid;
@@ -28,6 +28,7 @@ use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::auth::store;
 use crate::error::AppError;
+use crate::places::PlaceRow;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -236,7 +237,7 @@ async fn linked_places(
     user_id: Uuid,
     thread_id: Uuid,
 ) -> Result<Vec<LinkedPlace>, AppError> {
-    let rows: Vec<(Uuid, String, Option<String>, Option<f64>, Option<f64>)> = sqlx::query_as(
+    let rows: Vec<PlaceRow> = sqlx::query_as(
         "SELECT DISTINCT p.id, p.name, p.address, p.lat, p.lng \
            FROM note_places np \
            JOIN notes n ON n.id = np.note_id AND n.user_id = np.user_id \
@@ -257,6 +258,8 @@ async fn linked_places(
             address,
             lat,
             lng,
+            // The join reads `note_places`, so every row here is a real link.
+            link_state: PlaceEnrichment::Resolved,
         })
         .collect())
 }
@@ -421,7 +424,7 @@ pub async fn create_thread(
 
     // `[[Place Name]]` links to a place row the user already has, or queues a
     // candidate; capture never waits on a provider, so it stays offline.
-    crate::places::mentions::stage(&mut *tx, user.id, note.id(), note.body()).await?;
+    crate::places::mentions::stage(&mut tx, user.id, note.id(), note.body()).await?;
 
     tx.commit().await?;
 
