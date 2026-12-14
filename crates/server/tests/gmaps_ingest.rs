@@ -868,7 +868,7 @@ async fn a_saved_place_and_a_strand_mention_land_on_one_row() {
                \"The Larder\",\"bread\",\"https://maps.app.goo.gl/larder\",\"\",\
                \"123 Valencia St, San Francisco, CA\"\n";
     let (status, ingest) = harness.upload(&user, "Saved Places.csv", csv).await;
-    assert_eq!(status, StatusCode::CREATED, "{ingest:?}");
+    assert_eq!(status, StatusCode::OK, "{ingest:?}");
     assert_eq!(ingest.places_created, 1, "the addressed row resolves");
     assert_eq!(ingest.places_unresolved, 0, "nothing was left unplaced");
 
