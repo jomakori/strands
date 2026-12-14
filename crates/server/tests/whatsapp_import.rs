@@ -911,10 +911,7 @@ async fn allowlist_put_then_get_returns_the_same_set() {
     expected.sort();
     assert_eq!(listed, expected, "PUT then GET keeps both jids");
 
-    assert_eq!(
-        harness.set_allowlist(&user, &[OTHER]).await,
-        StatusCode::OK
-    );
+    assert_eq!(harness.set_allowlist(&user, &[OTHER]).await, StatusCode::OK);
     let (_, body) = harness.status(&user).await;
     assert_eq!(body.allowlist, vec![OTHER.to_owned()]);
 
