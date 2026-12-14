@@ -280,4 +280,55 @@ test.describe("whatsapp connector row", () => {
     // hides the path back to the QR, since either one can still win.
     await expect(toggle).toBeVisible();
   });
+
+  test("the back link shows its full label on a narrow screen", async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile-360", "narrow-viewport assertion");
+
+    await page.route("**/api/v1/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/me")) {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(PROFILE),
+        });
+      }
+      if (path.endsWith("/whatsapp")) {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(LINKED),
+        });
+      }
+      if (path.endsWith("/connectors")) {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify([WHATSAPP_ROW]),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: "[]",
+      });
+    });
+
+    await openSettings(page);
+    await page.goto("/connectors/whatsapp");
+    await expect(page).toHaveURL(/\/connectors\/whatsapp$/);
+    await expect(page.locator(".screen-head .back")).toBeVisible();
+    await expect(page.locator(".screen-title")).toHaveText("WhatsApp");
+
+    const label = await page.evaluate(() => {
+      const span = document.querySelector(".screen-head .back span")!;
+      return { scrollWidth: span.scrollWidth, clientWidth: span.clientWidth };
+    });
+    expect(
+      label.scrollWidth,
+      `back label is clipped: ${label.scrollWidth}px of text in ${label.clientWidth}px`,
+    ).toBeLessThanOrEqual(label.clientWidth + 1);
+  });
 });

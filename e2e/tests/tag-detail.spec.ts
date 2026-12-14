@@ -76,6 +76,33 @@ test.describe("tag detail", () => {
     await expect(viewer).toHaveCount(0);
   });
 
+  test("the archive control stays inside the viewport", async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile-360", "narrow-viewport assertion");
+
+    await page.goto("/");
+    await page.locator("#grid [data-tag-id]").first().click();
+    await expect(page.locator(".path-archive").first()).toBeVisible();
+
+    const edges = await page.evaluate(() => {
+      const archive = document.querySelector(".path-archive")!.getBoundingClientRect();
+      const summary = document.querySelector(".path-summary")!.getBoundingClientRect();
+      return {
+        archiveRight: archive.x + archive.width,
+        summaryLeft: summary.x,
+        summaryRight: summary.x + summary.width,
+        viewportWidth: window.innerWidth,
+      };
+    });
+    expect(
+      edges.archiveRight,
+      `archive control runs off screen: right edge ${edges.archiveRight}px in a ${edges.viewportWidth}px viewport`,
+    ).toBeLessThanOrEqual(edges.viewportWidth);
+    expect(edges.summaryLeft).toBeGreaterThanOrEqual(0);
+    expect(edges.summaryRight).toBeLessThanOrEqual(edges.viewportWidth);
+  });
+
   test("a path entry collapses and expands independently", async ({
     page,
   }) => {
