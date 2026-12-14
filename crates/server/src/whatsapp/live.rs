@@ -328,8 +328,8 @@ impl WhatsAppSession for LiveSession {
             };
             self.shared.clear_refusal();
             if let Err(error) = client.wait_for_socket_ready(PAIR_SOCKET_TIMEOUT).await {
-                let refusal = "the WhatsApp connection is not ready yet: try again in a moment"
-                    .to_owned();
+                let refusal =
+                    "the WhatsApp connection is not ready yet: try again in a moment".to_owned();
                 tracing::warn!(%error, "whatsapp socket not ready for pair code");
                 self.shared.record_refusal(refusal.clone());
                 return Err(WhatsAppError::Rejected(refusal));
