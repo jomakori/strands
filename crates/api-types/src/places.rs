@@ -79,6 +79,9 @@ pub struct BackfillResult {
     pub cache_misses: usize,
     /// One entry per distinct rounded key that resolved.
     pub places: Vec<BackfillPlace>,
+    /// Text mentions the same pass resolved, and why they stayed unresolved
+    /// when they did.
+    pub mentions: MentionResolveResult,
 }
 
 /// Nearby Search around a point. `radius_m` defaults to 800 m and is clamped by
@@ -119,5 +122,57 @@ pub struct AcceptedPlace {
     pub candidate_id: Uuid,
     pub note_id: Uuid,
     pub tag_id: Uuid,
+    pub name: String,
+}
+
+/// One place linked to a strand via mention resolution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedPlace {
+    pub id: Uuid,
+    pub name: String,
+    pub address: Option<String>,
+    pub lat: Option<f64>,
+    pub lng: Option<f64>,
+    /// Where the link stands: `resolved` once the mention points at a place row
+    /// in `note_places`, `unresolved` while it is still a pending text mention.
+    pub link_state: crate::gmaps::PlaceEnrichment,
+}
+
+/// Result of resolving text mention candidates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MentionResolveResult {
+    /// Total mention candidates attempted.
+    pub attempted: usize,
+    /// Successfully resolved and linked to places.
+    pub resolved: usize,
+    /// Could not be resolved (no match or no API key).
+    pub unresolved: usize,
+    /// Reason when resolution is blocked (e.g., missing API key).
+    pub reason: Option<String>,
+}
+
+/// One place with the strands that mention it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaceDetail {
+    pub id: Uuid,
+    pub name: String,
+    pub address: Option<String>,
+    pub lat: Option<f64>,
+    pub lng: Option<f64>,
+    /// Strands (threads) that mention this place.
+    pub mentioned_in: Vec<MentionedThread>,
+}
+
+/// A strand/thread that mentions a place.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MentionedThread {
+    pub id: Uuid,
+    pub title: String,
+}
+
+/// A place a strand card shows: just enough to label a chip that opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceRef {
+    pub id: Uuid,
     pub name: String,
 }

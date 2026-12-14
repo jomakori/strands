@@ -17,9 +17,9 @@ use strands_api_types::{
     CategorySummary, CollectionItem, CollectionSummary, ConnectorHistory, ConnectorImportRequest,
     ConnectorImportResult, ConnectorPreview, ConnectorSummary, CreateCollection,
     EditSummaryRequest, GenerateSummaryRequest, JudgeLinksResponse, LinkSummary, NewTag, NewThread,
-    PhotoPickResult, PhotoSession, Profile, SearchResult, SummaryHistory, SummaryVersion,
-    TagDetail, TagSummary, ThreadDetail, ThreadSummary, WhatsAppAddChat, WhatsAppAllowlist,
-    WhatsAppImportReport, WhatsAppPairRequest, WhatsAppStatus,
+    PhotoPickResult, PhotoSession, PlaceDetail, Profile, SearchResult, SummaryHistory,
+    SummaryVersion, TagDetail, TagSummary, ThreadDetail, ThreadSummary, WhatsAppAddChat,
+    WhatsAppAllowlist, WhatsAppImportReport, WhatsAppPairRequest, WhatsAppStatus,
 };
 use uuid::Uuid;
 
@@ -86,6 +86,11 @@ pub async fn list_threads(tag_id: Uuid) -> Result<Vec<ThreadSummary>, ApiError> 
 /// `GET /api/v1/threads/{id}`.
 pub async fn thread_detail(id: Uuid) -> Result<ThreadDetail, ApiError> {
     get_json(&format!("/api/v1/threads/{id}")).await
+}
+
+/// `GET /api/v1/places/{id}` — one place and the strands that mention it.
+pub async fn place_detail(id: Uuid) -> Result<PlaceDetail, ApiError> {
+    get_json(&format!("/api/v1/places/{id}")).await
 }
 
 /// `POST /api/v1/threads/{id}/archive` — the thread leaves its tag's list. Success is a

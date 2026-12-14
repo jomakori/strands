@@ -82,6 +82,21 @@ pub trait PlaceResolver: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<ResolvedPlace>, PlaceError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// Look a place up from its name alone: a `[[mention]]` in a strand has no
+    /// address, and an address requirement would leave every mention pending.
+    fn search<'a>(
+        &'a self,
+        _name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ResolvedPlace>, PlaceError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Whether this resolver can reach a provider at all. Callers that queue
+    /// work say why it stayed queued instead of returning a silent empty list.
+    fn configured(&self) -> bool {
+        true
+    }
 }
 
 /// The resolver used when no Places API key is configured.
@@ -120,6 +135,10 @@ impl PlaceResolver for UnconfiguredResolver {
                 "no Google Maps API key configured; Nearby Search is unavailable".into(),
             ))
         })
+    }
+
+    fn configured(&self) -> bool {
+        false
     }
 }
 
@@ -165,6 +184,42 @@ impl PlacesApiResolver {
         self.reverse_endpoint = reverse_endpoint;
         self.nearby_endpoint = nearby_endpoint;
         self
+    }
+
+    /// Text Search (New) for one query string. A saved place sends name and
+    /// address; a `[[mention]]` sends the name alone.
+    async fn text_search(&self, text: &str) -> Result<Option<ResolvedPlace>, PlaceError> {
+        let body = serde_json::json!({
+            "textQuery": text,
+            "maxResultCount": 1,
+        });
+
+        let response = self
+            .client
+            .post(&self.endpoint)
+            .header("X-Goog-Api-Key", &self.api_key)
+            .header(
+                "X-Goog-FieldMask",
+                "places.id,places.displayName,places.formattedAddress,places.location,\
+                 places.primaryType,places.types,places.addressComponents",
+            )
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| PlaceError::Transport(err.to_string()))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            return Err(PlaceError::Upstream(format!("{status}: {detail}")));
+        }
+
+        let parsed: SearchResponse = response
+            .json()
+            .await
+            .map_err(|err| PlaceError::Transport(err.to_string()))?;
+
+        Ok(parsed.places.into_iter().next().and_then(into_resolved))
     }
 }
 
@@ -222,37 +277,20 @@ impl PlaceResolver for PlacesApiResolver {
                 return Ok(None);
             }
 
-            let body = serde_json::json!({
-                "textQuery": format!("{}, {}", query.name.trim(), query.address.trim()),
-                "maxResultCount": 1,
-            });
+            let text = format!("{}, {}", query.name.trim(), query.address.trim());
+            self.text_search(&text).await
+        })
+    }
 
-            let response = self
-                .client
-                .post(&self.endpoint)
-                .header("X-Goog-Api-Key", &self.api_key)
-                .header(
-                    "X-Goog-FieldMask",
-                    "places.id,places.displayName,places.formattedAddress,places.location,\
-                     places.primaryType,places.types,places.addressComponents",
-                )
-                .json(&body)
-                .send()
-                .await
-                .map_err(|err| PlaceError::Transport(err.to_string()))?;
-
-            let status = response.status();
-            if !status.is_success() {
-                let detail = response.text().await.unwrap_or_default();
-                return Err(PlaceError::Upstream(format!("{status}: {detail}")));
+    fn search<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ResolvedPlace>, PlaceError>> {
+        Box::pin(async move {
+            if name.trim().is_empty() {
+                return Ok(None);
             }
-
-            let parsed: SearchResponse = response
-                .json()
-                .await
-                .map_err(|err| PlaceError::Transport(err.to_string()))?;
-
-            Ok(parsed.places.into_iter().next().and_then(into_resolved))
+            self.text_search(name.trim()).await
         })
     }
 

@@ -17,11 +17,12 @@ use axum::Json;
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::routing::post;
+use axum::routing::{get, post};
 use sqlx::PgPool;
 use strands_api_types::{
     AcceptedPlace, BackfillItem, BackfillPlace, BackfillRequest, BackfillResult,
-    MAX_BACKFILL_ITEMS, MAX_NEARBY_CANDIDATES, NearbyCandidate, NearbyRequest, NearbyResult,
+    MAX_BACKFILL_ITEMS, MAX_NEARBY_CANDIDATES, MentionResolveResult, MentionedThread,
+    NearbyCandidate, NearbyRequest, NearbyResult, PlaceDetail,
 };
 use strands_core::{NoteKind, PoiTag, Source, metro_tag};
 use uuid::Uuid;
@@ -41,10 +42,13 @@ pub const COORD_DECIMALS: u32 = 4;
 /// Default Nearby Search radius, matching the map surface's first ring.
 const DEFAULT_NEARBY_RADIUS_M: u32 = 800;
 
+pub mod mentions;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/places/backfill", post(backfill))
         .route("/api/v1/places/nearby", post(nearby))
+        .route("/api/v1/places/{place_id}", get(place_detail))
         .route(
             "/api/v1/places/candidates/{candidate_id}/accept",
             post(accept_candidate),
@@ -71,6 +75,9 @@ pub fn valid_coord(lat: f64, lng: f64) -> bool {
         && (-90.0..=90.0).contains(&lat)
         && (-180.0..=180.0).contains(&lng)
 }
+
+/// One `places` row: identity, label, address and coordinates.
+pub(crate) type PlaceRow = (Uuid, String, Option<String>, Option<f64>, Option<f64>);
 
 /// `geocode_cache` columns read back in one shot.
 type CacheRow = (
@@ -226,15 +233,29 @@ pub async fn backfill(
 ) -> Result<Json<BackfillResult>, AppError> {
     let Json(request) =
         payload.map_err(|_| AppError::BadRequest("invalid backfill body".into()))?;
-    if request.items.is_empty() {
-        return Err(AppError::BadRequest(
-            "backfill needs at least one item".into(),
-        ));
-    }
     if request.items.len() > MAX_BACKFILL_ITEMS {
         return Err(AppError::BadRequest(format!(
             "backfill accepts at most {MAX_BACKFILL_ITEMS} items per request"
         )));
+    }
+    if request.items.is_empty() {
+        // A pass with no coordinates is legitimate: capture queues mentions,
+        // and this is the route that drains them.
+        let mentions = mentions::resolve_pending(&state, user.id).await?;
+        if mentions.attempted == 0 {
+            return Err(AppError::BadRequest(
+                "backfill needs at least one item".into(),
+            ));
+        }
+        return Ok(Json(BackfillResult {
+            seen: 0,
+            resolved: 0,
+            skipped: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            places: Vec::new(),
+            mentions,
+        }));
     }
 
     // Keyed by rounded coordinate so the second copy of a place in the same
@@ -247,6 +268,12 @@ pub async fn backfill(
         cache_hits: 0,
         cache_misses: 0,
         places: Vec::new(),
+        mentions: MentionResolveResult {
+            attempted: 0,
+            resolved: 0,
+            unresolved: 0,
+            reason: None,
+        },
     };
 
     for BackfillItem {
@@ -297,7 +324,42 @@ pub async fn backfill(
         batch.insert(key, place);
     }
 
+    // The same pass drains the mention queue, so one press resolves both lanes.
+    result.mentions = mentions::resolve_pending(&state, user.id).await?;
+
     Ok(Json(result))
+}
+
+/// `GET /api/v1/places/{place_id}` — one place and the strands that mention it.
+/// A place that is not the caller's answers 404, never 403 or an empty body.
+pub async fn place_detail(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(place_id): Path<Uuid>,
+) -> Result<Json<PlaceDetail>, AppError> {
+    let row: Option<PlaceRow> = sqlx::query_as(
+        "SELECT id, name, address, lat, lng FROM places WHERE id = $1 AND user_id = $2",
+    )
+    .bind(place_id)
+    .bind(user.id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let (id, name, address, lat, lng) = row.ok_or(AppError::NotFound)?;
+
+    let mentioned_in = mentions::mentioned_in(&state.pool, user.id, place_id)
+        .await?
+        .into_iter()
+        .map(|(id, title)| MentionedThread { id, title })
+        .collect();
+
+    Ok(Json(PlaceDetail {
+        id,
+        name,
+        address,
+        lat,
+        lng,
+        mentioned_in,
+    }))
 }
 
 /// Stable identity for a staged card: Google's place id when present, otherwise

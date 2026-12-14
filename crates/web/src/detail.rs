@@ -247,14 +247,34 @@ fn focused_thread_id() -> Option<String> {
     entry.get_attribute("data-thread-id")
 }
 
+/// The coordinate line a place sheet prints: four decimals, so one chip pins a
+/// block while a whole float would read as noise.
+fn coordinates(lat: f64, lng: f64) -> String {
+    format!("{lat:.4}, {lng:.4}")
+}
+
 /// One collapsible thread entry: a summary row that toggles its path segments.
 /// Starts expanded so the stack's segments are visible without interaction, and stays
 /// collapsible so a crowded stack can be narrowed by hand.
 #[component]
 fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Element {
     let mut open = use_signal(|| true);
-    let mut viewer = use_signal(|| false);
+    let viewer = use_signal(|| false);
     use_focus_trap(viewer, "media-viewer");
+    // The place sheet is the other end of the link: a chip here opens the place and shows
+    // which strands mention it, so the relation reads in both directions.
+    let mut place_id = use_signal(|| None::<String>);
+    let mut place_open = use_signal(|| false);
+    use_focus_trap(place_open, "place-sheet");
+    let place = use_resource(move || async move {
+        match place_id() {
+            Some(id) => match Uuid::parse_str(&id) {
+                Ok(id) => Some(api::place_detail(id).await),
+                Err(_) => None,
+            },
+            None => None,
+        }
+    });
     let grid = use_context::<Grid>().0;
     let notice = use_context::<DetailNotice>().0;
     let tag_id = tag.id.clone();
@@ -312,6 +332,36 @@ fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Eleme
                     }
                 }
             }
+            if !thread.places.is_empty() || !thread.unresolved.is_empty() {
+                div { class: "path-places", "data-testid": "path-places",
+                    for place in thread.places.iter() {
+                        button {
+                            key: "place-{place.id}",
+                            class: "guide-chip",
+                            r#type: "button",
+                            "data-testid": "place-chip",
+                            "aria-label": "Open place “{place.name}”",
+                            onclick: {
+                                let id = place.id.clone();
+                                move |_| {
+                                    place_id.set(Some(id.clone()));
+                                    place_open.set(true);
+                                }
+                            },
+                            "{place.name}"
+                        }
+                    }
+                    for name in thread.unresolved.iter() {
+                        span {
+                            key: "pending-{name}",
+                            class: "kind-chip",
+                            "data-testid": "place-pending",
+                            title: "Mentioned here, not linked to a place yet",
+                            "{name} · pending"
+                        }
+                    }
+                }
+            }
         }
         if viewer() {
             if let Some(note_id) = thread.thumb_note_id.clone() {
@@ -347,6 +397,72 @@ fn PathEntry(tag: Tag, thread: ThreadPreview, threads: Signal<Threads>) -> Eleme
                         onclick: {
                             let mut open_viewer = viewer;
                             move |_| open_viewer.set(false)
+                        },
+                        "Close"
+                    }
+                }
+            }
+        }
+        if place_open() {
+            div {
+                class: "sheet",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-label": "Place linked from “{thread.title}”",
+                tabindex: "-1",
+                onkeydown: move |event| {
+                    if event.key().to_string() == "Escape" {
+                        event.stop_propagation();
+                        place_open.set(false);
+                        place_id.set(None);
+                    }
+                },
+                onclick: move |_| {
+                    place_open.set(false);
+                    place_id.set(None);
+                },
+                div {
+                    id: "place-sheet",
+                    class: "sheet__panel",
+                    "data-testid": "place-sheet",
+                    onclick: move |event| event.stop_propagation(),
+                    match &*place.read() {
+                        Some(Some(Ok(detail))) => rsx! {
+                            h2 { class: "sheet__heading", "data-testid": "place-name", "{detail.name}" }
+                            if let Some(address) = detail.address.clone() {
+                                p { class: "sheet__snippet", "data-testid": "place-address", "{address}" }
+                            }
+                            if let (Some(lat), Some(lng)) = (detail.lat, detail.lng) {
+                                p { class: "sheet__snippet", "data-testid": "place-coords",
+                                    "{coordinates(lat, lng)}"
+                                }
+                            }
+                            span { class: "sheet__tag", "Mentioned in" }
+                            ul { class: "sheet__results", "data-testid": "place-mentions",
+                                for mention in detail.mentioned_in.iter() {
+                                    li { key: "mention-{mention.id}", class: "sheet__row",
+                                        a {
+                                            class: "sheet__title",
+                                            href: "#/tags/{tag.id}",
+                                            "{mention.title}"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        Some(Some(Err(error))) => rsx! {
+                            p { class: "sheet__empty", "Could not read the place: {error}" }
+                        },
+                        _ => rsx! {
+                            p { class: "sheet__empty", "Reading the place…" }
+                        },
+                    }
+                    button {
+                        class: "sheet__submit",
+                        r#type: "button",
+                        onclick: move |_| {
+                            place_open.set(false);
+                            place_id.set(None);
                         },
                         "Close"
                     }

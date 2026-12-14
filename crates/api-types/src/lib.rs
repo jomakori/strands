@@ -46,7 +46,8 @@ pub use me::Profile;
 pub use photos::{PhotoPickResult, PhotoPickState, PhotoSession, PickedPhoto};
 pub use places::{
     AcceptedPlace, BackfillItem, BackfillPlace, BackfillRequest, BackfillResult, BackfillSource,
-    MAX_BACKFILL_ITEMS, MAX_NEARBY_CANDIDATES, NearbyCandidate, NearbyRequest, NearbyResult,
+    LinkedPlace, MAX_BACKFILL_ITEMS, MAX_NEARBY_CANDIDATES, MentionResolveResult, MentionedThread,
+    NearbyCandidate, NearbyRequest, NearbyResult, PlaceDetail, PlaceRef,
 };
 pub use search::SearchResult;
 pub use summary::{

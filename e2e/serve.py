@@ -179,6 +179,15 @@ SEED_USER = {
     ],
 }
 
+#: The places seeded strands mention, keyed by (tag, thread title). One name is already a saved
+#: place, so its card chip opens the place sheet; the other has no row yet and stays plain text.
+SEED_MENTIONS = {
+    ("sourdough", "Why my starter has a name"): {
+        "places": ["Tartine Bakery"],
+        "unresolved": ["Bar Basso"],
+    },
+}
+
 #: The other seeded account (T25's isolation case): three tags, none of them shared with the
 #: user above, so "only my tags render" is a claim a browser can falsify.
 SEED_SECOND_USER = {
@@ -245,6 +254,7 @@ def _store(session_id: str) -> dict:
         tags = {}
         threads = {}
         notes = {}
+        places = {}
         now = _now()
         for name, category, rows in seed["tags"]:
             tag_id = _stable(session_id, f"tag/{name}")
@@ -257,6 +267,19 @@ def _store(session_id: str) -> dict:
             for index, (title, minutes) in enumerate(rows):
                 thread_id = _stable(session_id, f"thread/{name}/{index}")
                 note_id = _stable(session_id, f"note/{name}/{index}")
+                mentioned = SEED_MENTIONS.get((name, title), {})
+                linked = []
+                for place_name in mentioned.get("places", []):
+                    place_id = _stable(session_id, f"place/{place_name}")
+                    places[place_id] = {
+                        "id": place_id,
+                        "name": place_name,
+                        "address": "600 Guerrero St, San Francisco, CA",
+                        "lat": 37.7614,
+                        "lng": -122.4241,
+                        "mentioned_in": [],
+                    }
+                    linked.append({"id": place_id, "name": place_name})
                 threads[thread_id] = {
                     "id": thread_id,
                     "tag_id": tag_id,
@@ -265,14 +288,23 @@ def _store(session_id: str) -> dict:
                     "updated_at": _iso(now - timedelta(minutes=minutes)),
                     "archived_at": None,
                     "thumb_note_id": note_id,
+                    "places": linked,
+                    "unresolved_mentions": list(mentioned.get("unresolved", [])),
                 }
                 notes[note_id] = thread_id
+        for place in places.values():
+            place["mentioned_in"] = [
+                {"id": thread["id"], "title": thread["title"]}
+                for thread in threads.values()
+                if any(link["id"] == place["id"] for link in thread["places"])
+            ]
         STORE[session_id] = {
             "profile": seed["profile"],
             "categories": categories,
             "tags": tags,
             "threads": threads,
             "notes": notes,
+            "places": places,
         }
         return STORE[session_id]
 
@@ -281,6 +313,16 @@ def _title(body: str) -> str:
     """The thread title the server would derive from a captured note."""
     line = " ".join(body.strip().splitlines()[0].split())
     return line if len(line) <= 80 else line[:77].rstrip() + "…"
+
+
+def _mentions(body: str) -> list[str]:
+    """The `[[place]]` names a strand mentions, in the order they appear."""
+    seen: list[str] = []
+    for name in re.findall(r"\[\[([^\[\]]{1,120})\]\]", body):
+        name = name.strip()
+        if name and name not in seen:
+            seen.append(name)
+    return seen
 
 
 class BundleHandler(http.server.SimpleHTTPRequestHandler):
@@ -352,6 +394,13 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
                 return self._json(404, {"error": "no such thread"})
             return self._json(200, self._thread(thread))
 
+        place_id = self._match(path, r"/api/v1/places/([^/]+)")
+        if place_id is not None:
+            place = store["places"].get(place_id)
+            if place is None:
+                return self._json(404, {"error": "no such place"})
+            return self._json(200, place)
+
         return self._json(404, {"error": "endpoint not served by the fixture bundle server"})
 
     def _api_post(self, path: str) -> None:
@@ -394,6 +443,8 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
                 tag_id = self._inbox(store)
             if tag_id not in store["tags"]:
                 return self._json(404, {"error": "no such tag"})
+            named = _mentions(text)
+            saved = {place["name"]: place for place in store["places"].values()}
             thread = {
                 "id": str(uuid.uuid4()),
                 "tag_id": tag_id,
@@ -402,8 +453,16 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
                 "updated_at": _iso(_now()),
                 "archived_at": None,
                 "thumb_note_id": None,
+                # A known place links straight away; the rest wait for the backfill the server runs.
+                "places": [
+                    {"id": saved[name]["id"], "name": name} for name in named if name in saved
+                ],
+                "unresolved_mentions": [name for name in named if name not in saved],
             }
             store["threads"][thread["id"]] = thread
+            for name in named:
+                if name in saved:
+                    saved[name]["mentioned_in"].append({"id": thread["id"], "title": thread["title"]})
             return self._json(201, self._thread(thread))
 
         thread_id = self._match(path, r"/api/v1/threads/([^/]+)/archive")
@@ -445,6 +504,8 @@ class BundleHandler(http.server.SimpleHTTPRequestHandler):
             "source_count": thread["source_count"],
             "updated_at": thread["updated_at"],
             "thumb_note_id": thread.get("thumb_note_id"),
+            "places": thread.get("places", []),
+            "unresolved_mentions": thread.get("unresolved_mentions", []),
         }
 
     def _inbox(self, store: dict) -> str:

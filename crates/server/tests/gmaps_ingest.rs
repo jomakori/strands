@@ -85,6 +85,35 @@ impl PlaceResolver for FakeGeocoder {
             }))
         })
     }
+
+    /// A `[[mention]]` carries no address, so this lane searches by name alone
+    /// and always finds one — the test is about linking, not about Google.
+    fn search<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ResolvedPlace>, PlaceError>> {
+        if name.trim().is_empty() {
+            return Box::pin(async { Ok(None) });
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let seed = name.bytes().fold(0u64, |acc, byte| {
+            acc.wrapping_mul(31).wrapping_add(byte as u64)
+        });
+        let place = ResolvedPlace {
+            name: name.to_owned(),
+            address: Some("500 Mention St, San Francisco, CA".to_owned()),
+            lat: 37.0 + (seed % 1000) as f64 / 100_000.0,
+            lng: -122.0 - (seed % 700) as f64 / 100_000.0,
+            place_id: Some(format!("fake-place-{seed}")),
+            primary_type: Some("restaurant".to_owned()),
+            types: vec!["restaurant".to_owned()],
+            metro: Some("San Francisco County".to_owned()),
+            locality: Some("San Francisco".to_owned()),
+            state: Some("California".to_owned()),
+            country: Some("United States".to_owned()),
+        };
+        Box::pin(async move { Ok(Some(place)) })
+    }
 }
 
 struct UnusedIdentity;
@@ -280,6 +309,36 @@ impl Harness {
         serde_json::from_slice(&bytes).unwrap_or_else(|error| {
             panic!("decode {uri}: {error}: {}", String::from_utf8_lossy(&bytes))
         })
+    }
+
+    async fn post_json(
+        &self,
+        user: &TestUser,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::post(uri)
+            .header(header::COOKIE, &user.cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build POST request");
+        let response = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("read body")
+            .to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            panic!("decode {uri}: {error}: {}", String::from_utf8_lossy(&bytes))
+        });
+        (status, value)
     }
 
     async fn count(&self, user: &TestUser, sql: &'static str) -> i64 {
@@ -789,4 +848,181 @@ async fn a_maps_key_resolves_a_place_import_to_coordinates() {
         )
         .await;
     assert_eq!(unresolved, 4, "the rest are still marked, not dropped");
+}
+
+/// A saved place and a strand that names it are one row, readable both ways.
+///
+/// The Maps lane stores the restaurant from the CSV; the strand lane records
+/// `[[The Larder]]` at capture and links it to that same row. The API then
+/// answers "which strands mention this place" and "which places does this
+/// strand mention", and a name with no row yet is reported as unresolved rather
+/// than dropped.
+#[tokio::test]
+async fn a_saved_place_and_a_strand_mention_land_on_one_row() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+
+    let csv = "Title,Note,URL,Comment,Address\n\
+               \"The Larder\",\"bread\",\"https://maps.app.goo.gl/larder\",\"\",\
+               \"123 Valencia St, San Francisco, CA\"\n";
+    let (status, ingest) = harness.upload(&user, "Saved Places.csv", csv).await;
+    assert_eq!(status, StatusCode::OK, "{ingest:?}");
+    assert_eq!(ingest.places_created, 1, "the addressed row resolves");
+    assert_eq!(ingest.places_unresolved, 0, "nothing was left unplaced");
+
+    let imported: Uuid =
+        sqlx::query_scalar("SELECT id FROM places WHERE user_id = $1 AND name = 'The Larder'")
+            .bind(user.id)
+            .fetch_one(&harness.pool)
+            .await
+            .expect("the CSV row became a place");
+
+    // The strand lane: two mentions, one of which has a place row already.
+    let (status, created) = harness
+        .post_json(
+            &user,
+            "/api/v1/threads",
+            serde_json::json!({
+                "body": "Lunch at [[The Larder]], then [[Bar Basso]] for a negroni.",
+                "tag_id": null,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["places"][0]["id"],
+        serde_json::json!(imported),
+        "the mention links the row the import wrote: {created}"
+    );
+    assert_eq!(created["places"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        created["unresolved_mentions"],
+        serde_json::json!(["Bar Basso"]),
+        "a name with no row yet is reported, not invented: {created}"
+    );
+
+    let linked: Vec<Uuid> =
+        sqlx::query_scalar("SELECT place_id FROM note_places WHERE user_id = $1")
+            .bind(user.id)
+            .fetch_all(&harness.pool)
+            .await
+            .expect("read links");
+    assert_eq!(linked, vec![imported], "one link, both lanes");
+
+    // Place → strands: the other end of the same link.
+    let detail: serde_json::Value = harness
+        .get_json(&user, &format!("/api/v1/places/{imported}"))
+        .await;
+    assert_eq!(detail["name"], serde_json::json!("The Larder"));
+    assert_eq!(detail["mentioned_in"][0]["id"], created["id"]);
+
+    // A place that is not the caller's answers 404, the same as one that is not there.
+    let stranger = harness.user().await;
+    let request = Request::get(format!("/api/v1/places/{imported}"))
+        .header(header::COOKIE, &stranger.cookie)
+        .body(Body::empty())
+        .expect("build cross-user request");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Strand → places, on the card list and on the detail body.
+    let thread_id = created["id"].as_str().expect("thread id").to_owned();
+    let strand: serde_json::Value = harness
+        .get_json(&user, &format!("/api/v1/threads/{thread_id}"))
+        .await;
+    assert_eq!(strand["places"][0]["id"], serde_json::json!(imported));
+    assert!(
+        strand["places"][0]["lat"].as_f64().is_some(),
+        "the detail carries the coordinates the sheet shows: {strand}"
+    );
+
+    let tag_id = created["tag_id"].as_str().expect("tag id").to_owned();
+    let cards: serde_json::Value = harness
+        .get_json(&user, &format!("/api/v1/tags/{tag_id}/threads"))
+        .await;
+    assert_eq!(
+        cards[0]["places"][0]["name"],
+        serde_json::json!("The Larder")
+    );
+    assert_eq!(
+        cards[0]["unresolved_mentions"],
+        serde_json::json!(["Bar Basso"])
+    );
+
+    // Backfill drains the queued mention through the resolver and links it.
+    let (status, filled) = harness
+        .post_json(
+            &user,
+            "/api/v1/places/backfill",
+            serde_json::json!({ "items": [] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{filled}");
+    assert_eq!(filled["mentions"]["attempted"], serde_json::json!(1));
+    assert_eq!(filled["mentions"]["resolved"], serde_json::json!(1));
+    assert_eq!(filled["mentions"]["unresolved"], serde_json::json!(0));
+
+    let strand: serde_json::Value = harness
+        .get_json(&user, &format!("/api/v1/threads/{thread_id}"))
+        .await;
+    assert_eq!(
+        strand["places"].as_array().map(Vec::len),
+        Some(2),
+        "the resolved mention joins the strand: {strand}"
+    );
+    assert_eq!(
+        strand["unresolved_mentions"],
+        serde_json::json!([]),
+        "nothing stays pending once it resolved"
+    );
+}
+
+/// Without a Places key the queue drains to nothing, and says why.
+#[tokio::test]
+async fn without_a_places_key_a_mention_stays_unresolved_with_a_reason() {
+    let Some(harness) = Harness::connect_without_maps_key().await else {
+        return;
+    };
+    let user = harness.user().await;
+
+    let (status, created) = harness
+        .post_json(
+            &user,
+            "/api/v1/threads",
+            serde_json::json!({ "body": "Negroni at [[Bar Basso]].", "tag_id": null }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["unresolved_mentions"],
+        serde_json::json!(["Bar Basso"])
+    );
+
+    let (status, filled) = harness
+        .post_json(
+            &user,
+            "/api/v1/places/backfill",
+            serde_json::json!({ "items": [] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{filled}");
+    assert_eq!(filled["mentions"]["attempted"], serde_json::json!(1));
+    assert_eq!(filled["mentions"]["resolved"], serde_json::json!(0));
+    assert_eq!(filled["mentions"]["unresolved"], serde_json::json!(1));
+    let reason = filled["mentions"]["reason"]
+        .as_str()
+        .expect("a reason, not a silent empty list");
+    assert!(reason.contains("no Google Places API key"), "{reason}");
+
+    let links: i64 = harness
+        .count(&user, "SELECT count(*) FROM note_places WHERE user_id = $1")
+        .await;
+    assert_eq!(links, 0, "nothing was linked without a lookup");
 }

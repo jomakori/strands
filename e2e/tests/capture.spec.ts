@@ -102,3 +102,29 @@ test.describe("quick capture", () => {
     });
   });
 });
+
+test.describe("place links", () => {
+  test("the place-linked strand shows its saved place on the tag detail", async ({
+    page,
+  }, testInfo) => {
+    // The seeded `sourdough` tag holds the strand that mentions Tartine Bakery, and the
+    // fixture already saves that place, so the path stack renders a real `place-chip`.
+    await page.goto("/");
+    const card = page.locator("#grid .tag[data-tag-id]", { hasText: "sourdough" });
+    await expect(card).toBeVisible();
+    await card.click();
+    await expect(page).toHaveURL(/\/tags\//);
+    await expect(page.locator("#tag-detail")).toBeVisible();
+
+    const chip = page.locator('[data-testid="place-chip"]');
+    await expect(chip).toHaveCount(1);
+    await expect(chip).toHaveText("Tartine Bakery");
+    await expect(chip).toBeVisible();
+
+    await awaitSplashGone(page);
+    await page.screenshot({
+      path: `captures/${testInfo.project.name}-places-tag.png`,
+      fullPage: true,
+    });
+  });
+});
