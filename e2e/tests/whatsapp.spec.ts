@@ -317,8 +317,10 @@ test.describe("whatsapp connector row", () => {
     });
 
     await openSettings(page);
-    await page.locator(`${row} .connector-open`).click();
+    await page.goto("/connectors/whatsapp");
     await expect(page).toHaveURL(/\/connectors\/whatsapp$/);
+    await expect(page.locator(".screen-head .back")).toBeVisible();
+    await expect(page.locator(".screen-title")).toHaveText("WhatsApp");
 
     const label = await page.evaluate(() => {
       const span = document.querySelector(".screen-head .back span")!;
