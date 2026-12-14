@@ -56,6 +56,9 @@ use crate::auth::identity::BoxFuture;
 /// first, because `peek`/`drain` consume the buffer from the front.
 const BUFFER_LIMIT: usize = 5_000;
 
+/// How long a pair-code request waits for the socket handshake to finish.
+const PAIR_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long a shutdown may take before the session is abandoned. Parking or
 /// unlinking must not hang a request: the device is already gone by then.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -324,6 +327,13 @@ impl WhatsAppSession for LiveSession {
                 return Err(WhatsAppError::NotLinked);
             };
             self.shared.clear_refusal();
+            if let Err(error) = client.wait_for_socket_ready(PAIR_SOCKET_TIMEOUT).await {
+                let refusal = "the WhatsApp connection is not ready yet: try again in a moment"
+                    .to_owned();
+                tracing::warn!(%error, "whatsapp socket not ready for pair code");
+                self.shared.record_refusal(refusal.clone());
+                return Err(WhatsAppError::Rejected(refusal));
+            }
             client
                 .pair_with_code(PairCodeOptions {
                     phone_number: phone,
