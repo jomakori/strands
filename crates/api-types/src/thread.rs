@@ -15,17 +15,29 @@ pub struct ThreadSummary {
     pub updated_at: DateTime<Utc>,
     /// Newest note in the thread that has media or a stored preview.
     pub thumb_note_id: Option<Uuid>,
+    /// Places linked to any note in this thread, for the card's chips.
+    #[serde(default)]
+    pub places: Vec<crate::places::PlaceRef>,
+    /// Place names mentioned as `[[Place Name]]` with no place row yet.
+    #[serde(default)]
+    pub unresolved_mentions: Vec<String>,
 }
 
 /// Body of `GET /api/v1/threads/{id}`, scoped to the caller (spec: a foreign
 /// id answers 404, never 403 or 200).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadDetail {
     pub id: Uuid,
     pub tag_id: Uuid,
     pub title: String,
     pub source_count: i32,
     pub updated_at: DateTime<Utc>,
+    /// Places resolved and linked to any note in this thread.
+    #[serde(default)]
+    pub linked_places: Vec<crate::places::LinkedPlace>,
+    /// Place names mentioned as `[[Place Name]]` but not yet resolved.
+    #[serde(default)]
+    pub unresolved_mentions: Vec<String>,
 }
 
 /// Body of `POST /api/v1/threads` — one captured note (T12).

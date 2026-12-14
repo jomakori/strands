@@ -885,6 +885,21 @@ button {
   font-size: 13px;
 }
 
+/* Places a strand mentions: one button per linked place, a dimmer chip per name
+ * still waiting on a lookup. The buttons inherit the page font; the shared chip
+ * class only draws the pill. */
+.path-places {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 14px 12px 30px;
+}
+
+.path-places button {
+  font: inherit;
+  cursor: pointer;
+}
+
 /* ---------- quick capture ---------- */
 
 .capture-form {

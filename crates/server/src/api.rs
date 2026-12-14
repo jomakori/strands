@@ -18,7 +18,8 @@ use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use strands_api_types::{
-    CategorySummary, NewTag, NewThread, Profile, TagDetail, TagSummary, ThreadDetail, ThreadSummary,
+    CategorySummary, LinkedPlace, NewTag, NewThread, Profile, TagDetail, TagSummary, ThreadDetail,
+    ThreadSummary,
 };
 use strands_core::{Note, NoteKind, Source, Tag};
 use uuid::Uuid;
@@ -166,16 +167,24 @@ pub async fn list_threads(
     .fetch_all(&state.pool)
     .await?;
 
+    let thread_ids: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
+    let links = crate::places::mentions::scan(&state.pool, user.id, &thread_ids).await?;
+
     let threads = rows
         .into_iter()
         .map(
-            |(id, tag_id, title, source_count, updated_at, thumb_note_id)| ThreadSummary {
-                id,
-                tag_id,
-                title,
-                source_count,
-                updated_at,
-                thumb_note_id,
+            |(id, tag_id, title, source_count, updated_at, thumb_note_id)| {
+                let linked = links.get(&id).cloned().unwrap_or_default();
+                ThreadSummary {
+                    id,
+                    tag_id,
+                    title,
+                    source_count,
+                    updated_at,
+                    thumb_note_id,
+                    places: linked.places,
+                    unresolved_mentions: linked.unresolved,
+                }
             },
         )
         .collect();
@@ -202,13 +211,54 @@ pub async fn thread_detail(
 
     let (id, tag_id, title, source_count, updated_at) = row.ok_or(AppError::NotFound)?;
 
+    let places = linked_places(&state, user.id, thread_id).await?;
+
+    let links = crate::places::mentions::scan(&state.pool, user.id, &[thread_id]).await?;
+    let unresolved_mentions = links
+        .get(&thread_id)
+        .map(|entry| entry.unresolved.clone())
+        .unwrap_or_default();
+
     Ok(Json(ThreadDetail {
         id,
         tag_id,
         title,
         source_count,
         updated_at,
+        places,
+        unresolved_mentions,
     }))
+}
+
+/// Places linked to one thread, with the coordinates the place sheet shows.
+async fn linked_places(
+    state: &AppState,
+    user_id: Uuid,
+    thread_id: Uuid,
+) -> Result<Vec<LinkedPlace>, AppError> {
+    let rows: Vec<(Uuid, String, Option<String>, Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT DISTINCT p.id, p.name, p.address, p.lat, p.lng \
+           FROM note_places np \
+           JOIN notes n ON n.id = np.note_id AND n.user_id = np.user_id \
+           JOIN places p ON p.id = np.place_id \
+          WHERE np.user_id = $1 AND n.thread_id = $2 \
+          ORDER BY p.name",
+    )
+    .bind(user_id)
+    .bind(thread_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, address, lat, lng)| LinkedPlace {
+            id,
+            name,
+            address,
+            lat,
+            lng,
+        })
+        .collect())
 }
 
 /// Archive one thread: it leaves its tag's list and keeps every note it holds.
@@ -369,7 +419,18 @@ pub async fn create_thread(
     .execute(&mut *tx)
     .await?;
 
+    // `[[Place Name]]` links to a place row the user already has, or queues a
+    // candidate; capture never waits on a provider, so it stays offline.
+    crate::places::mentions::stage(&mut *tx, user.id, note.id(), note.body()).await?;
+
     tx.commit().await?;
+
+    let places = linked_places(&state, user.id, thread_id).await?;
+    let links = crate::places::mentions::scan(&state.pool, user.id, &[thread_id]).await?;
+    let unresolved_mentions = links
+        .get(&thread_id)
+        .map(|entry| entry.unresolved.clone())
+        .unwrap_or_default();
 
     Ok((
         StatusCode::CREATED,
@@ -379,6 +440,8 @@ pub async fn create_thread(
             title,
             source_count: 1,
             updated_at,
+            places,
+            unresolved_mentions,
         }),
     ))
 }

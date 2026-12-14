@@ -102,6 +102,13 @@ impl Category {
     }
 }
 
+/// One place a card can chip: id to open, name to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceLink {
+    pub id: String,
+    pub name: String,
+}
+
 /// One preview line on a card: a thread and how long ago it last moved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadPreview {
@@ -113,6 +120,10 @@ pub struct ThreadPreview {
     pub age_minutes: u32,
     /// Note whose preview stands for the thread, when one has media.
     pub thumb_note_id: Option<String>,
+    /// Places this strand mentions, shown as chips on its card.
+    pub places: Vec<PlaceLink>,
+    /// Mentioned names with no place row yet, shown as pending chips.
+    pub unresolved: Vec<String>,
 }
 
 impl ThreadPreview {
@@ -123,6 +134,8 @@ impl ThreadPreview {
             title,
             age_minutes: 0,
             thumb_note_id: None,
+            places: Vec::new(),
+            unresolved: Vec::new(),
         }
     }
 }
@@ -240,6 +253,15 @@ pub fn preview(thread: &ThreadSummary, now: DateTime<Utc>) -> ThreadPreview {
         title: thread.title.clone(),
         age_minutes: age_minutes(thread.updated_at, now),
         thumb_note_id: thread.thumb_note_id.map(|id| id.to_string()),
+        places: thread
+            .places
+            .iter()
+            .map(|place| PlaceLink {
+                id: place.id.to_string(),
+                name: place.name.clone(),
+            })
+            .collect(),
+        unresolved: thread.unresolved_mentions.clone(),
     }
 }
 
