@@ -338,7 +338,7 @@ test.describe("import wizard", () => {
     await expect(body).not.toContainText("Could not load candidates");
 
     await expect(page.locator(card)).toHaveCount(0);
-    await expect(page.locator(summary)).toHaveText("Import 0 conversations");
+    await expect(page.locator(summary)).toHaveText("Nothing selected yet");
     await expect(page.locator('[data-testid="wa-chat-import"]')).toBeDisabled();
     await expect(page.locator('[data-testid="import-open-settings"]')).toHaveCount(0);
 
