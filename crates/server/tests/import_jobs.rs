@@ -570,7 +570,7 @@ async fn latest_returns_the_newest_job_and_ignores_other_users() {
 /// The rig holds `job_phases` under an exclusive lock and leaves a completion
 /// uncommitted. The header read has to read `jobs` first and then wait on
 /// `job_phases`; only then does the completion commit, landing inside the gap
-/// between the two reads.
+/// between the two reads. The lock is table-wide, so hold it briefly (about 1s max).
 #[tokio::test]
 async fn a_job_header_never_mixes_counters_from_two_snapshots() {
     use strands_core::{JobKind, JobPhase, JobPhaseState, JobState};
@@ -578,7 +578,6 @@ async fn a_job_header_never_mixes_counters_from_two_snapshots() {
     let Some(pool) = common::connect("import_jobs").await else {
         return;
     };
-    let app = app(&pool, Arc::new(Hold::default()));
     let user = user(&pool, "snapshot").await;
 
     // Seed a job that already landed item-1: imported = 1, import phase done = 1.
@@ -656,11 +655,21 @@ async fn a_job_header_never_mixes_counters_from_two_snapshots() {
         .await
         .expect("bump done");
 
+    // The reader gets its own single-connection pool so its pid is identifiable.
+    let reader_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+        .await
+        .expect("connect reader pool");
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&reader_pool)
+        .await
+        .expect("reader backend pid");
+    let reader_app = app(&reader_pool, Arc::new(Hold::default()));
     let path = job_path(job_id);
-    let reader_app = app.clone();
     let reader = tokio::spawn(async move { get(&reader_app, &user, &path).await });
 
-    // Wait until the header read is blocked on `job_phases`; it has then read
+    // Wait until this reader is blocked on `job_phases`; it has then read
     // the old `imported` counter, so committing now lands in the gap.
     let mut spins = 0;
     loop {
@@ -668,8 +677,9 @@ async fn a_job_header_never_mixes_counters_from_two_snapshots() {
             "SELECT count(*) FROM pg_locks l \
              JOIN pg_stat_activity a ON a.pid = l.pid \
              WHERE NOT l.granted AND l.relation = 'job_phases'::regclass \
-               AND a.query LIKE '%FROM job_phases%'",
+               AND l.pid = $1 AND a.query LIKE '%FROM job_phases%'",
         )
+        .bind(reader_pid)
         .fetch_one(&pool)
         .await
         .expect("read pg_locks");
@@ -677,14 +687,19 @@ async fn a_job_header_never_mixes_counters_from_two_snapshots() {
             break;
         }
         spins += 1;
-        assert!(spins < 500, "the header read never waited on job_phases");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(spins < 200, "the header read never waited on job_phases");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     landing.commit().await.expect("commit the landing");
 
     let (status, header) = reader.await.expect("header read task");
     assert_eq!(status, StatusCode::OK, "{header}");
+    assert_eq!(
+        header["imported"], 1,
+        "rig did not straddle the commit: {header}"
+    );
+    assert_eq!(header["phases"][1]["done"], 1, "{header}");
     assert_eq!(
         header["imported"], header["phases"][1]["done"],
         "a header read mixed two snapshots: {header}"
