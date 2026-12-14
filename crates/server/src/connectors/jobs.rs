@@ -336,6 +336,14 @@ pub async fn header(
     connector: &str,
     job_id: Uuid,
 ) -> Result<ImportJob, AppError> {
+    // One snapshot for the header, phases and issues: a reader polling a live
+    // import must not mix counters from before a commit with a phase state
+    // written after it.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+
     let job: Option<(JobState, i32, Option<String>)> = sqlx::query_as(
         "SELECT state, imported, container FROM jobs \
          WHERE id = $1 AND user_id = $2 AND connector = $3",
@@ -343,7 +351,7 @@ pub async fn header(
     .bind(job_id)
     .bind(user)
     .bind(connector)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     let (state, imported, container) = job.ok_or(AppError::NotFound)?;
 
@@ -353,7 +361,7 @@ pub async fn header(
     )
     .bind(job_id)
     .bind(user)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let phases: Vec<ImportJobPhase> = phase_rows
         .into_iter()
@@ -371,8 +379,9 @@ pub async fn header(
     )
     .bind(job_id)
     .bind(user)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let issues: Vec<ImportJobIssue> = issue_rows
         .into_iter()
         .map(|(level, message, item_key, resolved)| ImportJobIssue {
