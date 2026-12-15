@@ -7,6 +7,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -121,6 +122,8 @@ struct FakeFactory {
     sessions: Mutex<HashMap<UserId, Arc<FakeSession>>>,
     /// The number a client is built to pair with, as the deploy configures it.
     configured: Mutex<Option<String>>,
+    opens: AtomicUsize,
+    open_delay_ms: AtomicU64,
 }
 
 impl FakeFactory {
@@ -128,6 +131,8 @@ impl FakeFactory {
         Self {
             sessions: Mutex::new(HashMap::new()),
             configured: Mutex::new(None),
+            opens: AtomicUsize::new(0),
+            open_delay_ms: AtomicU64::new(0),
         }
     }
 
@@ -151,25 +156,32 @@ impl SessionFactory for FakeFactory {
         user_id: UserId,
         _restore: Option<Vec<u8>>,
     ) -> BoxFuture<'_, Result<Arc<dyn WhatsAppSession>, WhatsAppError>> {
-        let session = self.session(user_id);
-        // A client is built for the configured number, the way the live factory
-        // passes it to `with_pair_code`.
-        let configured = self.configured.lock().expect("factory lock").clone();
-        {
-            let mut pair_phone = session.pair_phone.lock().expect("pair phone lock");
-            if pair_phone.is_none() {
-                *pair_phone = configured;
+        let delay = self.open_delay_ms.load(Ordering::SeqCst);
+        Box::pin(async move {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
-        }
-        // Opening a session is how a retry starts: a fresh client is live, so a
-        // previously failed one comes back healthy.
-        {
-            let mut state = session.state.lock().expect("state lock");
-            if state.is_dead() {
-                *state = LinkState::Linked;
+            let session = self.session(user_id);
+            // A client is built for the configured number, the way the live factory
+            // passes it to `with_pair_code`.
+            let configured = self.configured.lock().expect("factory lock").clone();
+            {
+                let mut pair_phone = session.pair_phone.lock().expect("pair phone lock");
+                if pair_phone.is_none() {
+                    *pair_phone = configured;
+                }
             }
-        }
-        Box::pin(async move { Ok(session as Arc<dyn WhatsAppSession>) })
+            // Opening a session is how a retry starts: a fresh client is live, so a
+            // previously failed one comes back healthy.
+            {
+                let mut state = session.state.lock().expect("state lock");
+                if state.is_dead() {
+                    *state = LinkState::Linked;
+                }
+            }
+            Ok(session as Arc<dyn WhatsAppSession>)
+        })
     }
 }
 
@@ -829,6 +841,70 @@ async fn a_stored_link_survives_a_restart_as_needs_sign_in() {
     .await
     .expect("read connector row");
     assert_eq!(row_status, "needs_sign_in");
+}
+
+#[tokio::test]
+async fn a_parked_session_reopens_once_on_status() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let row = strands_server::whatsapp::store::connector(&harness.pool, user.id)
+        .await
+        .expect("connector row");
+    let cipher = SessionCipher::from_bytes(&[7u8; 32]).expect("valid test key");
+    strands_server::whatsapp::store::save_session(&harness.pool, row.id, user.id, &cipher, b"parked")
+        .await
+        .expect("store parked session");
+    strands_server::whatsapp::store::set_status(
+        &harness.pool,
+        row.id,
+        "connected",
+        Some("stale error"),
+    )
+    .await
+    .expect("seed connected row");
+    strands_server::whatsapp::store::upsert_chat(
+        &harness.pool,
+        user.id,
+        &ChatSummary {
+            jid: Jid::parse(ALLOWED).expect("valid jid"),
+            display_name: Some("Ana".to_owned()),
+            is_group: false,
+        },
+    )
+    .await
+    .expect("store chat");
+    // Simulate a restart: the row and parked session survive, the map does not.
+    harness.whatsapp.forget(user.id);
+
+    harness.factory.open_delay_ms.store(50, Ordering::SeqCst);
+    let (first, second) = tokio::join!(harness.status(&user), harness.status(&user));
+    harness.factory.open_delay_ms.store(0, Ordering::SeqCst);
+
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(second.0, StatusCode::OK);
+    assert_eq!(
+        first.1.state,
+        WhatsAppLinkState::Linked,
+        "a parked session reopens as linked"
+    );
+    assert_eq!(second.1.state, WhatsAppLinkState::Linked);
+    assert!(
+        first.1.chats.iter().any(|chat| chat.jid == ALLOWED),
+        "stored chats survive the restart"
+    );
+    assert_eq!(
+        harness.factory.opens.load(Ordering::SeqCst),
+        1,
+        "concurrent status polls open the parked session once"
+    );
+
+    let after = strands_server::whatsapp::store::connector(&harness.pool, user.id)
+        .await
+        .expect("connector row");
+    assert_eq!(after.status, "connected");
+    assert_eq!(after.last_error, None, "stale error is cleared");
 }
 
 #[tokio::test]

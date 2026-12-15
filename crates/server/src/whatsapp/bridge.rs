@@ -443,6 +443,7 @@ impl SessionFactory for UnconfiguredFactory {
 pub struct Registry {
     factory: Arc<dyn SessionFactory>,
     sessions: std::sync::Mutex<HashMap<UserId, Arc<dyn WhatsAppSession>>>,
+    connect_lock: tokio::sync::Mutex<()>,
 }
 
 impl Registry {
@@ -450,6 +451,7 @@ impl Registry {
         Self {
             factory,
             sessions: std::sync::Mutex::new(HashMap::new()),
+            connect_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -467,6 +469,8 @@ impl Registry {
         user_id: UserId,
         restore: Option<Vec<u8>>,
     ) -> Result<Arc<dyn WhatsAppSession>, WhatsAppError> {
+        // Serialize opens so two concurrent callers cannot both start a device link.
+        let _guard = self.connect_lock.lock().await;
         if let Some(session) = self.session(user_id) {
             return Ok(session);
         }

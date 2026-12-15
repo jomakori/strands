@@ -104,12 +104,23 @@ async fn pair(
         state.whatsapp.forget(user.id);
     }
     if state.whatsapp.session(user.id).is_none() {
-        // A parked session means the phone is still linked: reopen it instead of
-        // asking the user to scan again.
-        let parked = store::load_session(&state.pool, row.id, cipher).await?;
-        if let Err(error) = state.whatsapp.connect(user.id, parked).await {
+        // A parked session means the phone is still linked: reopen it instead
+        // of asking the user to scan again; with nothing parked, open fresh
+        // here because pairing is the one action allowed to start a brand
+        // new link (status polling must not).
+        let open_result = match reopen_parked(&state, user.id, row.id, Some(cipher)).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => state
+                .whatsapp
+                .connect(user.id, None)
+                .await
+                .map(|_| ())
+                .map_err(AppError::from),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = open_result {
             store::set_status(&state.pool, row.id, "error", Some(&error.to_string())).await?;
-            return Err(error.into());
+            return Err(error);
         }
     }
 
@@ -348,9 +359,35 @@ fn chats_match(live: &[ChatSummary], stored: &[StoredChat]) -> bool {
     })
 }
 
+/// Reopen a parked session through the same connect path pairing uses.
+async fn reopen_parked(
+    state: &AppState,
+    user_id: Uuid,
+    connector_id: Uuid,
+    cipher: Option<&SessionCipher>,
+) -> Result<Option<std::sync::Arc<dyn WhatsAppSession>>, AppError> {
+    let Some(cipher) = cipher else {
+        return Ok(None);
+    };
+    let Some(parked) = store::load_session(&state.pool, connector_id, cipher).await? else {
+        return Ok(None);
+    };
+    let session = state.whatsapp.connect(user_id, Some(parked)).await?;
+    Ok(Some(session))
+}
+
 async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus, AppError> {
     let row = store::connector(&state.pool, user_id).await?;
-    let session = state.whatsapp.session(user_id);
+    let mut session = state.whatsapp.session(user_id);
+
+    // Reopen the parked session before concluding a connected row is dead.
+    if session.is_none() && row.status == "connected" {
+        if let Ok(Some(live)) =
+            reopen_parked(state, user_id, row.id, state.whatsapp_cipher.as_deref()).await
+        {
+            session = Some(live);
+        }
+    }
 
     let state_snapshot = session
         .as_ref()
@@ -432,7 +469,7 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
 
     // A live, healthy link is the truth: record it, so a row that had been
     // marked failed recovers as soon as the retry succeeds.
-    if state_snapshot.is_linked() && row.status != "connected" {
+    if state_snapshot.is_linked() && (row.status != "connected" || row.last_error.is_some()) {
         store::set_status(&state.pool, row.id, "connected", None).await?;
         last_error = None;
     }
