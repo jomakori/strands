@@ -81,11 +81,13 @@ test.describe("first-run board (T29)", () => {
   // so it keeps the plain notice and the capture hint instead of the import pitch.
   test("a chip that hides every tag keeps the filtered-empty state", async ({ page }) => {
     const travel = "3f0c1f7a-0000-4000-8000-0000000000b1";
+    const tech = "3f0c1f7a-0000-4000-8000-0000000000c1";
     const kyoto = "3f0c1f7a-0000-4000-8000-0000000000b2";
     await page.route("**/api/v1/categories", (route) =>
       route.fulfill({
         json: [
           { id: travel, name: "Travel", color: "#2F6F4F", position: 0 },
+          { id: tech, name: "Tech", color: "#2F5D8C", position: 1 },
         ],
       }),
     );

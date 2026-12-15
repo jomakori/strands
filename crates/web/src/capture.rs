@@ -14,7 +14,7 @@ use strands_api_types::{CategorySummary, TagSummary};
 use uuid::Uuid;
 
 use crate::api;
-use crate::data::{self, Category};
+use crate::data::{self, CategoryView};
 use crate::home::{CatGlyph, Grid};
 use crate::routes::Route;
 use crate::state::RetryNotice;
@@ -36,7 +36,7 @@ pub fn Capture() -> Element {
 
     let mut body = use_signal(String::new);
     let mut tag_field = use_signal(String::new);
-    let mut category = use_signal(|| Category::Travel);
+    let mut chosen_category = use_signal(|| Option::<String>::None);
     let mut categories = use_signal(Vec::<CategorySummary>::new);
     let mut known_tags = use_signal(Vec::<TagSummary>::new);
     let mut saving = use_signal(|| false);
@@ -68,7 +68,14 @@ pub fn Capture() -> Element {
             }
         }
         match api::list_categories().await {
-            Ok(rows) => categories.set(rows),
+            Ok(rows) => {
+                if let Some(first) = rows.first() {
+                    if chosen_category().is_none() {
+                        chosen_category.set(Some(first.id.to_string()));
+                    }
+                }
+                categories.set(rows);
+            }
             Err(error) => {
                 failure = failure.or_else(|| {
                     Some(format!(
@@ -80,6 +87,13 @@ pub fn Capture() -> Element {
         }
         picker_error.set(failure);
     });
+
+    let category_views = data::chip_order(&categories());
+    let effective: Option<CategoryView> = category_views
+        .iter()
+        .find(|view| Some(&view.id) == chosen_category().as_ref())
+        .cloned()
+        .or_else(|| category_views.first().cloned());
 
     let typed = tag_field();
     let matches: Vec<String> = grid()
@@ -97,6 +111,7 @@ pub fn Capture() -> Element {
     let chars = body().chars().count();
     let ready = chars > 0 && !typed.trim().is_empty() && !saving();
 
+    let submit_effective = effective.clone();
     let submit = Callback::new(move |_: ()| {
         let text = body().trim().to_owned();
         let tag_name = tag_field().trim().to_owned();
@@ -108,11 +123,10 @@ pub fn Capture() -> Element {
             .iter()
             .find(|tag| tag.name.eq_ignore_ascii_case(&tag_name))
             .map(|tag| tag.id);
-        let category_id = categories()
-            .iter()
-            .find(|row| row.name.eq_ignore_ascii_case(category().label()))
-            .map(|row| row.id);
-        let chosen_category = category();
+        let category_id = submit_effective
+            .as_ref()
+            .and_then(|view| Uuid::parse_str(&view.id).ok());
+        let chosen_category = submit_effective.clone().unwrap_or_default();
 
         let local_id = format!("capture-{}", local_seq());
         data::insert_capture(
@@ -230,14 +244,15 @@ pub fn Capture() -> Element {
                                     "Create “{typed.trim()}” under"
                                 }
                                 div { class: "capture-cats", role: "group", "aria-label": "New tag category",
-                                    for option in Category::ALL {
+                                    for option in category_views.iter() {
                                         button {
-                                            key: "{option.key()}",
-                                            class: if category() == option { "capture-cat on" } else { "capture-cat" },
+                                            key: "{option.id}",
+                                            class: if effective.as_ref().is_some_and(|chosen| chosen.id == option.id) { "capture-cat on" } else { "capture-cat" },
                                             r#type: "button",
                                             "data-cat": option.key(),
-                                            onclick: move |_| category.set(option),
-                                            CatGlyph { category: option, size: 16 }
+                                            style: "--cat: {option.accent()};",
+                                            onclick: { let id = option.id.clone(); move |_| chosen_category.set(Some(id.clone())) },
+                                            CatGlyph { category: option.clone(), size: 16 }
                                             span { "{option.label()}" }
                                         }
                                     }

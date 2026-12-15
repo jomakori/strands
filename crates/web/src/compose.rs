@@ -14,7 +14,7 @@ use strands_api_types::CategorySummary;
 use uuid::Uuid;
 
 use crate::api;
-use crate::data::{self, Category};
+use crate::data::{self, CategoryView};
 use crate::focus_trap::use_focus_trap;
 use crate::home::{CatGlyph, Grid};
 use crate::keys::Shortcuts;
@@ -75,7 +75,7 @@ pub fn NewStrandSheet(open: Signal<bool>, announce: Signal<String>) -> Element {
     let mut tag_field = use_signal(String::new);
     let mut title = use_signal(String::new);
     let mut note = use_signal(String::new);
-    let mut category = use_signal(|| Category::Travel);
+    let mut chosen_category = use_signal(|| Option::<String>::None);
     let mut categories = use_signal(Vec::<CategorySummary>::new);
     let mut filed = use_signal(|| None::<(Uuid, String)>);
     let mut saving = use_signal(|| false);
@@ -93,13 +93,27 @@ pub fn NewStrandSheet(open: Signal<bool>, announce: Signal<String>) -> Element {
         }
         reading.set(None);
         match api::list_categories().await {
-            Ok(rows) => categories.set(rows),
+            Ok(rows) => {
+                if let Some(first) = rows.first() {
+                    if chosen_category().is_none() {
+                        chosen_category.set(Some(first.id.to_string()));
+                    }
+                }
+                categories.set(rows);
+            }
             Err(error) => reading.set(Some(format!(
                 "Could not load your categories ({}). A new tag cannot be filed yet.",
                 describe(&error)
             ))),
         }
     });
+
+    let category_views = data::chip_order(&categories());
+    let effective: Option<CategoryView> = category_views
+        .iter()
+        .find(|view| Some(&view.id) == chosen_category().as_ref())
+        .cloned()
+        .or_else(|| category_views.first().cloned());
 
     let typed = tag_field();
     let held = filed();
@@ -131,6 +145,8 @@ pub fn NewStrandSheet(open: Signal<bool>, announce: Signal<String>) -> Element {
     let left = MAX_BODY_CHARS.saturating_sub(used);
     let ready = !typed.trim().is_empty() && !typed_title.trim().is_empty() && !saving() && left > 0;
 
+    let effective_hint = effective.clone();
+    let chosen_id_hint = effective.as_ref().map(|view| view.id.clone());
     let submit = Callback::new(move |_: ()| {
         if saving() {
             return;
@@ -149,13 +165,16 @@ pub fn NewStrandSheet(open: Signal<bool>, announce: Signal<String>) -> Element {
         // A card that is already on the grid knows its own colour: filing a note into it must not
         // repaint it with whatever category the picker happened to be showing.
         let chosen = match exact.as_ref() {
-            Some(tag) => tag.category,
-            None => category(),
+            Some(tag) => tag.category.clone(),
+            None => effective_hint.clone().unwrap_or_default(),
         };
-        let category_id = categories()
-            .iter()
-            .find(|row| row.name.eq_ignore_ascii_case(chosen.label()))
-            .map(|row| row.id);
+        let category_id = if exact.is_some() {
+            None
+        } else {
+            chosen_id_hint
+                .as_ref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        };
         // The card knows its tag's id already when the tag is on the grid — that is the list the
         // combobox filters, so an existing tag never needs a second read.
         let existing = exact.clone().and_then(|tag| Uuid::parse_str(&tag.id).ok());
@@ -345,14 +364,15 @@ pub fn NewStrandSheet(open: Signal<bool>, announce: Signal<String>) -> Element {
                                 id: "new-strand-cats-panel",
                                 p { class: "capture-create-hint", "Create “{typed.trim()}” under" }
                                 div { class: "capture-cats", role: "group", "aria-label": "New tag category",
-                                    for option in Category::ALL {
+                                    for option in category_views.iter() {
                                         button {
-                                            key: "{option.key()}",
-                                            class: if category() == option { "capture-cat on" } else { "capture-cat" },
+                                            key: "{option.id}",
+                                            class: if effective.as_ref().is_some_and(|chosen| chosen.id == option.id) { "capture-cat on" } else { "capture-cat" },
                                             r#type: "button",
                                             "data-cat": option.key(),
-                                            onclick: move |_| category.set(option),
-                                            CatGlyph { category: option, size: 16 }
+                                            style: "--cat: {option.accent()};",
+                                            onclick: { let id = option.id.clone(); move |_| chosen_category.set(Some(id.clone())) },
+                                            CatGlyph { category: option.clone(), size: 16 }
                                             span { "{option.label()}" }
                                         }
                                     }

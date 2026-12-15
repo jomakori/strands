@@ -17,87 +17,80 @@ use chrono::{DateTime, Utc};
 use strands_api_types::{CategorySummary, TagSummary, ThreadSummary};
 use uuid::Uuid;
 
-/// The five fixed categories (spec §4). Order here is the chip order on the home surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Category {
-    Travel,
-    Tech,
-    Food,
-    Reading,
-    Ideas,
+/// One server category as the view models need it (STRD-74).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryView {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub position: i32,
 }
 
-impl Category {
-    /// Every category, in chip order.
-    pub const ALL: [Category; 5] = [
-        Category::Travel,
-        Category::Tech,
-        Category::Food,
-        Category::Reading,
-        Category::Ideas,
-    ];
+impl CategoryView {
+    /// Stable lowercase slug for `data-chip` / `data-cat` selectors and DOM keys.
+    pub fn key(&self) -> String {
+        self.name
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect()
+    }
 
-    /// Stable key, used for `data-` attributes and (later) filter query state.
-    pub fn key(self) -> &'static str {
-        match self {
-            Category::Travel => "travel",
-            Category::Tech => "tech",
-            Category::Food => "food",
-            Category::Reading => "reading",
-            Category::Ideas => "ideas",
+    /// The server's display name, verbatim.
+    pub fn label(&self) -> &str {
+        &self.name
+    }
+
+    /// Server colour when it is a literal hex value; grey otherwise.
+    pub fn accent(&self) -> String {
+        let raw = self.color.trim();
+        let hex = raw.strip_prefix('#').unwrap_or("");
+        if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            format!("#{hex}")
+        } else {
+            "#888888".to_owned()
         }
     }
 
-    /// Human label, shown in the chip and as the card eyebrow.
-    pub fn label(self) -> &'static str {
-        match self {
-            Category::Travel => "Travel",
-            Category::Tech => "Tech",
-            Category::Food => "Food",
-            Category::Reading => "Reading",
-            Category::Ideas => "Ideas",
+    /// Inner markup of the 24×24 stroked glyph; seed names keep their mark, others get a tag.
+    pub fn glyph(&self) -> &'static str {
+        let name = self.name.trim();
+        if name.eq_ignore_ascii_case("Travel") {
+            r#"<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>"#
+        } else if name.eq_ignore_ascii_case("Tech") {
+            r#"<path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12"/>"#
+        } else if name.eq_ignore_ascii_case("Food") {
+            r#"<path d="M4 12h16a8 8 0 0 1-16 0zM9 8c0-1.5 1-1.5 1-3M14 8c0-1.5 1-1.5 1-3"/>"#
+        } else if name.eq_ignore_ascii_case("Reading") {
+            r#"<path d="M4 5.5C6 4.5 9 4.5 12 6c3-1.5 6-1.5 8-.5V19c-2-1-5-1-8 .5-3-1.5-6-1.5-8-.5zM12 6v13.5"/>"#
+        } else if name.eq_ignore_ascii_case("Ideas") {
+            r#"<circle cx="6" cy="7" r="2"/><circle cx="18" cy="6" r="1.6"/><circle cx="12" cy="17" r="2.6"/><path d="m7.6 8.6 3 6.2M16.9 7.5l-3.5 7.4"/>"#
+        } else {
+            r#"<path d="M4 4h8l8 8-8 8-8-8z"/><circle cx="8.5" cy="8.5" r="1.4"/>"#
         }
     }
+}
 
-    /// The category a server row names, matched on the label the server stores. Case- and
-    /// whitespace-insensitive because the name crosses a network boundary, where casing rules
-    /// are the writer's, not ours.
-    pub fn from_label(label: &str) -> Option<Self> {
-        let wanted = label.trim();
-        Self::ALL
-            .into_iter()
-            .find(|category| category.label().eq_ignore_ascii_case(wanted))
-    }
-
-    /// CSS custom-property holding this category's ink. Category hue is the only colour
-    /// on the surface; everything else is ink-on-ink (spec §3 visual system).
-    pub fn accent(self) -> &'static str {
-        match self {
-            Category::Travel => "var(--travel)",
-            Category::Tech => "var(--tech)",
-            Category::Food => "var(--food)",
-            Category::Reading => "var(--reading)",
-            Category::Ideas => "var(--ideas)",
+/// Fallback for rows whose category the server did not return.
+impl Default for CategoryView {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Unknown".to_owned(),
+            color: "#888888".to_owned(),
+            position: i32::MAX,
         }
     }
+}
 
-    /// Inner markup of the 24×24 stroked glyph, copied from the design reference so the
-    /// chip and the card eyebrow carry the same mark.
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Category::Travel => {
-                r#"<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>"#
-            }
-            Category::Tech => r#"<path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12"/>"#,
-            Category::Food => {
-                r#"<path d="M4 12h16a8 8 0 0 1-16 0zM9 8c0-1.5 1-1.5 1-3M14 8c0-1.5 1-1.5 1-3"/>"#
-            }
-            Category::Reading => {
-                r#"<path d="M4 5.5C6 4.5 9 4.5 12 6c3-1.5 6-1.5 8-.5V19c-2-1-5-1-8 .5-3-1.5-6-1.5-8-.5zM12 6v13.5"/>"#
-            }
-            Category::Ideas => {
-                r#"<circle cx="6" cy="7" r="2"/><circle cx="18" cy="6" r="1.6"/><circle cx="12" cy="17" r="2.6"/><path d="m7.6 8.6 3 6.2M16.9 7.5l-3.5 7.4"/>"#
-            }
+impl From<&CategorySummary> for CategoryView {
+    fn from(summary: &CategorySummary) -> Self {
+        Self {
+            id: summary.id.to_string(),
+            name: summary.name.clone(),
+            color: summary.color.clone(),
+            position: summary.position,
         }
     }
 }
@@ -146,7 +139,7 @@ impl ThreadPreview {
 pub struct Tag {
     pub id: String,
     pub name: String,
-    pub category: Category,
+    pub category: CategoryView,
     /// Total threads, not just the previews carried here.
     pub thread_count: u32,
     pub threads: Vec<ThreadPreview>,
@@ -174,11 +167,9 @@ pub fn home_rows(
     threads: &HashMap<Uuid, Vec<ThreadSummary>>,
     now: DateTime<Utc>,
 ) -> Vec<Tag> {
-    let by_id: HashMap<Uuid, Category> = categories
+    let by_id: HashMap<Uuid, CategoryView> = categories
         .iter()
-        .filter_map(|category| {
-            category_at(category.position, &category.name).map(|mapped| (category.id, mapped))
-        })
+        .map(|category| (category.id, CategoryView::from(category)))
         .collect();
 
     let mut rows: Vec<Tag> = tags
@@ -190,7 +181,7 @@ pub fn home_rows(
             by_id.get(&summary.category_id).map(|category| {
                 tag_row(
                     summary,
-                    *category,
+                    category.clone(),
                     threads.get(&summary.id).map(Vec::as_slice),
                     now,
                 )
@@ -201,20 +192,18 @@ pub fn home_rows(
     rows
 }
 
-/// Which of the five categories a server row names: by seed position first (the order the
-/// server lays them down), then by name, for a server whose positions have drifted.
-pub fn category_at(position: i32, name: &str) -> Option<Category> {
-    usize::try_from(position)
-        .ok()
-        .and_then(|index| Category::ALL.get(index).copied())
-        .or_else(|| Category::from_label(name))
+/// Every server category, ordered by server position for the home chip bar (STRD-74).
+pub fn chip_order(categories: &[CategorySummary]) -> Vec<CategoryView> {
+    let mut views: Vec<CategoryView> = categories.iter().map(CategoryView::from).collect();
+    views.sort_by_key(|view| view.position);
+    views
 }
 
 /// One grid card from one server row: identity and count from the summary, previews from the
 /// tag's thread list, newest first.
 pub fn tag_row(
     summary: &TagSummary,
-    category: Category,
+    category: CategoryView,
     threads: Option<&[ThreadSummary]>,
     now: DateTime<Utc>,
 ) -> Tag {
@@ -274,7 +263,7 @@ pub fn find_tag(tags: &[Tag], tag_id: &str) -> Option<Tag> {
 /// Breadcrumb segments for one thread in a tag's path stack: category, tag, thread title.
 pub fn thread_path(tag: &Tag, thread: &ThreadPreview) -> Vec<String> {
     vec![
-        tag.category.label().to_string(),
+        tag.category.name.clone(),
         tag.name.to_string(),
         thread.title.to_string(),
     ]
@@ -282,9 +271,9 @@ pub fn thread_path(tag: &Tag, thread: &ThreadPreview) -> Vec<String> {
 
 /// Narrow the grid to the active categories. An empty selection means "everything", which is
 /// the home surface's resting state — chips are additive, never a mode.
-pub fn visible(tags: &[Tag], active: &[Category]) -> Vec<Tag> {
+pub fn visible(tags: &[Tag], active: &[String]) -> Vec<Tag> {
     tags.iter()
-        .filter(|tag| active.is_empty() || active.contains(&tag.category))
+        .filter(|tag| active.is_empty() || active.contains(&tag.category.id))
         .cloned()
         .collect()
 }
@@ -303,7 +292,7 @@ pub struct Capture {
     /// Thread id the grid uses until the server names one.
     pub local_id: String,
     pub tag_name: String,
-    pub category: Category,
+    pub category: CategoryView,
     pub title: String,
 }
 
@@ -324,7 +313,7 @@ pub fn insert_capture(tags: &mut Vec<Tag>, capture: &Capture) {
             // A brand-new tag has no server id yet; reconciliation fills it in.
             id: format!("local-tag-{}", capture.local_id),
             name: capture.tag_name.clone(),
-            category: capture.category,
+            category: capture.category.clone(),
             thread_count: 1,
             threads: vec![preview],
         }),
@@ -337,7 +326,7 @@ pub struct Strand {
     /// The server's tag id, already created when the tag was new.
     pub tag_id: String,
     pub tag_name: String,
-    pub category: Category,
+    pub category: CategoryView,
     pub thread_id: String,
     /// The title the server derived from the body.
     pub title: String,
@@ -372,7 +361,7 @@ pub fn add_strand(tags: &mut Vec<Tag>, strand: &Strand) {
             Tag {
                 id: strand.tag_id.clone(),
                 name: strand.tag_name.clone(),
-                category: strand.category,
+                category: strand.category.clone(),
                 thread_count: 1,
                 threads: vec![preview],
             },
@@ -384,7 +373,7 @@ pub fn add_strand(tags: &mut Vec<Tag>, strand: &Strand) {
     // A card capture left behind carries a `local-tag-` id; the server's answer replaces it.
     tag.id = strand.tag_id.clone();
     tag.name = strand.tag_name.clone();
-    tag.category = strand.category;
+    tag.category = strand.category.clone();
     tag.thread_count += 1;
     tag.threads.insert(0, preview);
     tag.threads.truncate(PREVIEWS);
@@ -528,5 +517,72 @@ pub fn tag_plural(n: usize) -> String {
         "1 tag".to_string()
     } else {
         format!("{n} tags")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strands_api_types::CategorySummary;
+
+    fn category(name: &str, color: &str, position: i32) -> CategorySummary {
+        CategorySummary {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            color: color.to_owned(),
+            position,
+        }
+    }
+
+    #[test]
+    fn sixth_category_survives_rows_and_chips_with_server_colour() {
+        let mut categories: Vec<CategorySummary> = vec![
+            category("Travel", "#0ea5e9", 0),
+            category("Tech", "#a78bfa", 1),
+            category("Food", "#f59e0b", 2),
+            category("Reading", "#34d399", 3),
+            category("Ideas", "#f472b6", 4),
+            category("Photos", "#7aa2f7", 5),
+        ];
+        // Server order is not assumed; chips follow position.
+        categories.swap(5, 0);
+        let photos = categories
+            .iter()
+            .find(|row| row.name == "Photos")
+            .expect("photos fixture");
+        let tag = TagSummary {
+            id: Uuid::new_v4(),
+            name: "Camera roll".to_owned(),
+            category_id: photos.id,
+            thread_count: 3,
+            created_at: Utc::now(),
+        };
+        let rows = home_rows(
+            std::slice::from_ref(&tag),
+            &categories,
+            &HashMap::new(),
+            Utc::now(),
+        );
+        assert_eq!(rows.len(), 1, "a sixth category's tag must not be dropped");
+        assert_eq!(rows[0].category.name, "Photos");
+        assert_eq!(rows[0].category.accent(), "#7aa2f7");
+        assert_eq!(rows[0].category.key(), "photos");
+        assert_eq!(rows[0].category.glyph(), CategoryView::default().glyph());
+
+        let order = chip_order(&categories);
+        assert_eq!(order.len(), 6);
+        let names: Vec<&str> = order.iter().map(|c| c.label()).collect();
+        assert_eq!(
+            names,
+            vec!["Travel", "Tech", "Food", "Reading", "Ideas", "Photos"]
+        );
+
+        let active = vec![photos.id.to_string()];
+        assert_eq!(visible(&rows, &active).len(), 1);
+        assert!(visible(&rows, &[Uuid::new_v4().to_string()]).is_empty());
+
+        let mut category = rows[0].category.clone();
+        category.color = "red; background:url(x)".to_owned();
+        assert_eq!(category.accent(), "#888888");
     }
 }

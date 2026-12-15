@@ -119,7 +119,7 @@ fn DetailCard(tag: Tag) -> Element {
             style: "--cat: {tag.category.accent()};",
             "data-tag-id": tag.id,
             div { class: "cat-row",
-                CatGlyph { category: tag.category, size: 20 }
+                CatGlyph { category: tag.category.clone(), size: 20 }
                 span { class: "cat-name", "{tag.category.label()}" }
             }
             h1 { class: "name", id: "detail-name", "{tag.name}" }
