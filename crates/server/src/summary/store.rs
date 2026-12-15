@@ -5,6 +5,8 @@
 //! `DATABASE_URL`. The user id is always a parameter, never assumed, so every
 //! query here is auditable the same way `auth::store`'s are.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use strands_api_types::SummaryState as WireState;
@@ -12,6 +14,7 @@ use strands_api_types::SummaryVersion;
 use strands_core::{SummaryPreset, SummaryState, TagId, UserId};
 use uuid::Uuid;
 
+use super::prompt::StrandNotes;
 use super::{guide_columns, guide_from_columns};
 use strands_api_types::SummaryGuide;
 
@@ -103,22 +106,59 @@ pub async fn tag_exists_for_user(
         .await
 }
 
-/// Every note body under a tag, in a stable order so the same notes always
-/// hash identically (the `id` tiebreaker makes the order deterministic even
-/// when several notes share an `occurred_at`).
-pub async fn fetch_note_bodies(
+/// A tag's notes in the two shapes summary generation needs, from one
+/// query: the flat chronological bodies `compute_source_hash` hashes, and
+/// the same notes grouped by strand (see [`group_by_strand`]) that
+/// `build_prompt` renders. Reading the notes once keeps the hash and the
+/// prompt describing the same snapshot.
+pub async fn fetch_notes_for_summary(
     pool: &PgPool,
     tag_id: TagId,
     user_id: UserId,
-) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT body FROM notes WHERE tag_id = $1 AND user_id = $2 \
-         ORDER BY occurred_at ASC, id ASC",
+) -> Result<(Vec<String>, Vec<StrandNotes>), sqlx::Error> {
+    let rows: Vec<(Option<Uuid>, Option<String>, String)> = sqlx::query_as(
+        "SELECT notes.thread_id, threads.title, notes.body \
+         FROM notes LEFT JOIN threads ON threads.id = notes.thread_id \
+         WHERE notes.tag_id = $1 AND notes.user_id = $2 \
+         ORDER BY notes.occurred_at ASC, notes.id ASC",
     )
     .bind(tag_id)
     .bind(user_id)
     .fetch_all(pool)
-    .await
+    .await?;
+
+    let notes = rows.iter().map(|(_, _, body)| body.clone()).collect();
+    Ok((notes, group_by_strand(rows)))
+}
+
+/// Fold flat `(thread_id, thread_title, body)` rows into one [`StrandNotes`]
+/// per thread, preserving first-seen order. A `None` thread id never joins
+/// another row, so every threadless note is its own strand.
+fn group_by_strand(rows: Vec<(Option<Uuid>, Option<String>, String)>) -> Vec<StrandNotes> {
+    let mut strands: Vec<StrandNotes> = Vec::new();
+    let mut thread_index: HashMap<Uuid, usize> = HashMap::new();
+
+    for (thread_id, title, body) in rows {
+        match thread_id {
+            Some(id) => {
+                if let Some(&index) = thread_index.get(&id) {
+                    strands[index].bodies.push(body);
+                } else {
+                    thread_index.insert(id, strands.len());
+                    strands.push(StrandNotes {
+                        title,
+                        bodies: vec![body],
+                    });
+                }
+            }
+            None => strands.push(StrandNotes {
+                title: None,
+                bodies: vec![body],
+            }),
+        }
+    }
+
+    strands
 }
 
 /// The highest-numbered version for a tag, if any exists yet.
@@ -361,5 +401,76 @@ fn row_from_tuple(row: SummaryRowTuple) -> SummaryVersionRow {
         source_hash,
         state,
         created_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(
+        thread_id: Option<Uuid>,
+        title: Option<&str>,
+        body: &str,
+    ) -> (Option<Uuid>, Option<String>, String) {
+        (thread_id, title.map(str::to_owned), body.to_owned())
+    }
+
+    #[test]
+    fn same_thread_notes_stay_in_one_strand_in_chronological_order() {
+        let thread = Uuid::new_v4();
+        let rows = vec![
+            row(Some(thread), Some("Trip"), "first"),
+            row(Some(thread), Some("Trip"), "second"),
+            row(Some(thread), Some("Trip"), "third"),
+        ];
+
+        let strands = group_by_strand(rows);
+
+        assert_eq!(strands.len(), 1);
+        assert_eq!(strands[0].bodies, vec!["first", "second", "third"]);
+    }
+
+    #[test]
+    fn two_threadless_notes_become_two_strands() {
+        let rows = vec![row(None, None, "alone one"), row(None, None, "alone two")];
+
+        let strands = group_by_strand(rows);
+
+        assert_eq!(strands.len(), 2);
+        assert_eq!(strands[0].bodies, vec!["alone one"]);
+        assert_eq!(strands[1].bodies, vec!["alone two"]);
+    }
+
+    #[test]
+    fn mixed_thread_and_threadless_rows_each_keep_their_own_strand() {
+        let thread_a = Uuid::new_v4();
+        let rows = vec![
+            row(Some(thread_a), Some("A"), "a1"),
+            row(None, None, "loose note"),
+            row(Some(thread_a), Some("A"), "a2"),
+        ];
+
+        let strands = group_by_strand(rows);
+
+        assert_eq!(strands.len(), 2);
+        assert_eq!(strands[0].title.as_deref(), Some("A"));
+        assert_eq!(strands[0].bodies, vec!["a1", "a2"]);
+        assert_eq!(strands[1].title, None);
+        assert_eq!(strands[1].bodies, vec!["loose note"]);
+    }
+
+    #[test]
+    fn thread_title_propagates_to_the_strand_it_belongs_to() {
+        let thread = Uuid::new_v4();
+        let rows = vec![
+            row(Some(thread), Some("Weekend plans"), "one"),
+            row(Some(thread), Some("Weekend plans"), "two"),
+        ];
+
+        let strands = group_by_strand(rows);
+
+        assert_eq!(strands.len(), 1);
+        assert_eq!(strands[0].title.as_deref(), Some("Weekend plans"));
     }
 }

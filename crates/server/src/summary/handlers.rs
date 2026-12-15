@@ -64,7 +64,7 @@ pub async fn generate_summary(
         return Err(AppError::NotFound);
     }
 
-    let notes = store::fetch_note_bodies(&state.pool, tag_id, user.id).await?;
+    let (notes, strands) = store::fetch_notes_for_summary(&state.pool, tag_id, user.id).await?;
     let source_hash = compute_source_hash(&request.guide, &notes);
 
     if !request.force
@@ -74,7 +74,7 @@ pub async fn generate_summary(
         return Ok(Json(existing.into()));
     }
 
-    let prompt = build_prompt(&request.guide, &notes);
+    let prompt = build_prompt(&request.guide, &strands);
     let body = state.summarizer.summarize(&prompt).await?;
 
     let version = store::insert_version(

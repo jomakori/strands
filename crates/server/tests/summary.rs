@@ -11,8 +11,8 @@
 //! Needs a live, migrated Postgres (`DATABASE_URL`); see `tests/common/mod.rs`
 //! for the skip rules.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
@@ -66,9 +66,11 @@ impl IdentityProvider for FakeIdentityProvider {
 }
 
 /// Stands in for LiteLLM: counts every call so a short-circuited generate is
-/// provable, and answers deterministically so version bodies are inspectable.
+/// provable, captures the last prompt so its strand sections are inspectable,
+/// and answers deterministically so version bodies are inspectable too.
 struct CountingSummarizer {
     calls: Arc<AtomicUsize>,
+    last_prompt: Arc<Mutex<String>>,
 }
 
 impl Summarizer for CountingSummarizer {
@@ -81,6 +83,7 @@ impl Summarizer for CountingSummarizer {
         prompt: &'a str,
     ) -> SummarizeBoxFuture<'a, Result<String, SummarizeError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_prompt.lock().unwrap() = prompt.to_owned();
         let body = format!("generated summary ({} chars of prompt)", prompt.len());
         Box::pin(async move { Ok(body) })
     }
@@ -91,6 +94,7 @@ struct Harness {
     pool: PgPool,
     run: String,
     calls: Arc<AtomicUsize>,
+    last_prompt: Arc<Mutex<String>>,
 }
 
 impl Harness {
@@ -107,6 +111,7 @@ impl Harness {
 
         let run = Uuid::new_v4().simple().to_string();
         let calls = Arc::new(AtomicUsize::new(0));
+        let last_prompt = Arc::new(Mutex::new(String::new()));
         let app = router(AppState::new(
             pool.clone(),
             config,
@@ -114,6 +119,7 @@ impl Harness {
             Arc::new(strands_core::Registry::new()),
             Arc::new(CountingSummarizer {
                 calls: calls.clone(),
+                last_prompt: last_prompt.clone(),
             }),
         ));
 
@@ -122,6 +128,7 @@ impl Harness {
             pool,
             run,
             calls,
+            last_prompt,
         })
     }
 
@@ -229,6 +236,44 @@ impl Harness {
         .bind(note_id)
         .bind(user_id)
         .bind(tag_id)
+        .bind(body)
+        .bind(format!("note-{note_id}"))
+        .execute(&self.pool)
+        .await
+        .expect("insert note");
+    }
+
+    /// Creates a thread under `tag_id` and returns its id.
+    async fn create_thread(&self, user_id: UserId, tag_id: Uuid, title: &str) -> Uuid {
+        let thread_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO threads (id, user_id, tag_id, title) VALUES ($1, $2, $3, $4)")
+            .bind(thread_id)
+            .bind(user_id)
+            .bind(tag_id)
+            .bind(title)
+            .execute(&self.pool)
+            .await
+            .expect("insert thread");
+        thread_id
+    }
+
+    /// Like `insert_note`, but attaches the note to `thread_id`.
+    async fn insert_note_in_thread(
+        &self,
+        user_id: UserId,
+        tag_id: Uuid,
+        thread_id: Uuid,
+        body: &str,
+    ) {
+        let note_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO notes (id, user_id, tag_id, thread_id, kind, body, occurred_at, source, dedupe_key) \
+             VALUES ($1, $2, $3, $4, 'text', $5, now(), 'manual', $6)",
+        )
+        .bind(note_id)
+        .bind(user_id)
+        .bind(tag_id)
+        .bind(thread_id)
         .bind(body)
         .bind(format!("note-{note_id}"))
         .execute(&self.pool)
@@ -399,4 +444,57 @@ async fn history_lists_versions_newest_first() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"], "not found");
+}
+
+/// Two threads in one tag must render as two separate "Strand" sections in
+/// the prompt sent to the LLM, each carrying only its own thread's notes.
+#[tokio::test]
+async fn two_threads_in_one_tag_render_as_two_strand_sections_in_the_prompt() {
+    let Some(harness) =
+        Harness::connect("two_threads_in_one_tag_render_as_two_strand_sections_in_the_prompt")
+            .await
+    else {
+        return;
+    };
+
+    let cookie = harness.login(&format!("strands-{}", harness.run)).await;
+    let user_id = harness.user_id(&cookie).await;
+    let tag_id = harness.create_tag(user_id, "two-threads").await;
+
+    let thread_a = harness
+        .create_thread(user_id, tag_id, "WhatsApp with Mo")
+        .await;
+    harness
+        .insert_note_in_thread(user_id, tag_id, thread_a, "lunch at noon")
+        .await;
+
+    let thread_b = harness
+        .create_thread(user_id, tag_id, "Google Photos: Paris trip")
+        .await;
+    harness
+        .insert_note_in_thread(user_id, tag_id, thread_b, "photo from the Louvre")
+        .await;
+
+    let (status, version) = harness
+        .post_json(
+            &format!("/api/v1/tags/{tag_id}/summary"),
+            &cookie,
+            &json!({ "guide": { "kind": "shorter" }, "force": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{version}");
+
+    let prompt = harness.last_prompt.lock().unwrap().clone();
+    assert!(prompt.contains("Strand 1: WhatsApp with Mo"));
+    assert!(prompt.contains("Strand 2: Google Photos: Paris trip"));
+
+    let first_idx = prompt.find("Strand 1").expect("strand 1 heading");
+    let second_idx = prompt.find("Strand 2").expect("strand 2 heading");
+    let first_section = &prompt[first_idx..second_idx];
+    let second_section = &prompt[second_idx..];
+
+    assert!(first_section.contains("lunch at noon"));
+    assert!(!first_section.contains("Louvre"));
+    assert!(second_section.contains("Louvre"));
+    assert!(!second_section.contains("lunch at noon"));
 }
