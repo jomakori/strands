@@ -388,27 +388,31 @@ test.describe("header: view selector and account menu", () => {
     await expect(page.locator('#acctMenu [data-m="signout"]')).toBeInViewport();
   });
 
-  // STRD-75: PR #91 only fixed <=430px; .top-row's tablet/portrait grid (700-1023px) let an
-  // unconstrained .brand column overlap the centred .search-trigger pill. One project runs this
-  // (viewport gets overridden per-width below) so the widths aren't duplicated across projects.
-  test("the brand never overlaps the search pill at tablet/portrait widths", async ({
-    page,
-  }, testInfo) => {
+  // Keep .brand, the search pill and .top-tools in separate columns at every header width.
+  test("the header row never overlaps its own controls", async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-1440", "viewport is overridden per width below");
 
     await page.goto("/");
     await expect(page.locator("#grid [data-tag-id]").first()).toBeVisible();
 
-    for (const width of [390, 700, 768, 900, 1024]) {
+    const overlaps = (a: { x: number; width: number }, b: { x: number; width: number }) =>
+      a.x < b.x + b.width && a.x + a.width > b.x;
+
+    for (const width of [320, 390, 700, 768, 800, 900, 1024, 1312, 1440]) {
       await page.setViewportSize({ width, height: 1000 });
       const brand = await page.locator(".brand").boundingBox();
       const search = await page.locator(".search-trigger").boundingBox();
+      const tools = await page.locator(".top-tools").boundingBox();
       expect(brand, `.brand has no box at ${width}px`).not.toBeNull();
       expect(search, `.search-trigger has no box at ${width}px`).not.toBeNull();
+      expect(tools, `.top-tools has no box at ${width}px`).not.toBeNull();
 
-      const intersects =
-        brand!.x < search!.x + search!.width && brand!.x + brand!.width > search!.x;
-      expect(intersects, `.brand overlaps .search-trigger at ${width}px`).toBe(false);
+      expect(overlaps(brand!, search!), `.brand overlaps .search-trigger at ${width}px`).toBe(
+        false,
+      );
+      expect(overlaps(search!, tools!), `.search-trigger overlaps .top-tools at ${width}px`).toBe(
+        false,
+      );
 
       const { scrollWidth, clientWidth } = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,
