@@ -377,6 +377,33 @@ pub async fn insert_version(
     })
 }
 
+fn row_from_tuple(row: SummaryRowTuple) -> SummaryVersionRow {
+    let (
+        id,
+        tag_id,
+        version,
+        body,
+        model_alias,
+        preset,
+        guide_text,
+        source_hash,
+        state,
+        created_at,
+    ) = row;
+    SummaryVersionRow {
+        id,
+        tag_id,
+        version,
+        body,
+        model_alias,
+        preset,
+        guide_text,
+        source_hash,
+        state,
+        created_at,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,32 +472,5 @@ mod tests {
 
         assert_eq!(strands.len(), 1);
         assert_eq!(strands[0].title.as_deref(), Some("Weekend plans"));
-    }
-}
-
-fn row_from_tuple(row: SummaryRowTuple) -> SummaryVersionRow {
-    let (
-        id,
-        tag_id,
-        version,
-        body,
-        model_alias,
-        preset,
-        guide_text,
-        source_hash,
-        state,
-        created_at,
-    ) = row;
-    SummaryVersionRow {
-        id,
-        tag_id,
-        version,
-        body,
-        model_alias,
-        preset,
-        guide_text,
-        source_hash,
-        state,
-        created_at,
     }
 }
