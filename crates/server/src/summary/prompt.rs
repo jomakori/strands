@@ -1,12 +1,12 @@
 //! Builds the one prompt sent to the LLM from a tag's strands and the chosen
-//! guide (ticket T7; strand isolation fix STRD-79).
+//! guide (ticket T7).
 //!
 //! A tag can hold several independent strands (threads) — a WhatsApp chat, a
 //! Google Photos import, a manual note thread, and so on. Each strand keeps
 //! its own notes in its own clearly separated section here, and the
 //! instruction tells the model to summarize every strand from only its own
 //! content, one brief item per strand. Nothing here merges notes across
-//! strands or groups imports by source or time — that was the bug.
+//! strands or groups imports by source or time.
 
 use strands_api_types::SummaryGuide;
 
@@ -135,9 +135,8 @@ mod tests {
         assert!(lower.contains("never merge"));
     }
 
-    /// The core STRD-79 regression: two strands must render as clearly
-    /// separated sections, and one strand's content must never leak into
-    /// another strand's section.
+    /// Two strands must render as clearly separated sections, and one
+    /// strand's content must never leak into another strand's section.
     #[test]
     fn each_strand_gets_its_own_section_with_no_cross_strand_leakage() {
         let strands = vec![

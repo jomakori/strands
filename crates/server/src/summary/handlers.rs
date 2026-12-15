@@ -64,7 +64,7 @@ pub async fn generate_summary(
         return Err(AppError::NotFound);
     }
 
-    let notes = store::fetch_note_bodies(&state.pool, tag_id, user.id).await?;
+    let (notes, strands) = store::fetch_notes_for_summary(&state.pool, tag_id, user.id).await?;
     let source_hash = compute_source_hash(&request.guide, &notes);
 
     if !request.force
@@ -74,10 +74,6 @@ pub async fn generate_summary(
         return Ok(Json(existing.into()));
     }
 
-    // Prompt building reads the same notes grouped by strand (STRD-79), so
-    // each strand is summarized from only its own content; the source hash
-    // above still hashes the flat note bodies, which is all it needs to do.
-    let strands = store::fetch_strand_notes(&state.pool, tag_id, user.id).await?;
     let prompt = build_prompt(&request.guide, &strands);
     let body = state.summarizer.summarize(&prompt).await?;
 
