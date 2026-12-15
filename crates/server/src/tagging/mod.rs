@@ -31,7 +31,7 @@ pub struct TagItem {
 
 /// Assigns tag names to a batch of items, given the user's existing names.
 pub trait Tagger: Send + Sync {
-    /// The LiteLLM alias this tagger calls (spec: `strands.cheap`).
+    /// The LiteLLM alias this tagger calls (spec: `qwen3.6-35b-local`).
     fn model_alias(&self) -> &str;
 
     /// One call's worth of items in, one tag name per item out, same order.

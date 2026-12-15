@@ -171,7 +171,7 @@ mod tests {
                 version: 1,
                 body: "Trains, mostly.".to_owned(),
                 guide: crate::summary::SummaryGuide::Shorter,
-                model_alias: "strands.summary".to_owned(),
+                model_alias: "gpt-6-luna".to_owned(),
                 state: crate::summary::SummaryState::Approved,
                 created_at: Utc::now(),
             }],

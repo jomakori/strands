@@ -6,7 +6,7 @@ import { expect, test, type Page } from "@playwright/test";
 // the card (and out of the way of a text field).
 
 const TAG_STUB = "00000000-0000-4000-8000-000000000001";
-const MODEL_ALIAS = "strands.summary";
+const MODEL_ALIAS = "gpt-6-luna";
 
 type Version = {
   id: string;

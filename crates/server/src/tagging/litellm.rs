@@ -5,7 +5,7 @@ use crate::llm::{BoxFuture, LiteLlmClient, LlmError};
 use super::{TagItem, Tagger, build_tag_prompt, parse_tag_names};
 
 /// LiteLLM alias tagging calls, and only tagging calls (ticket T9).
-pub const TAGGING_MODEL_ALIAS: &str = "strands.cheap";
+pub const TAGGING_MODEL_ALIAS: &str = "qwen3.6-35b-local";
 
 pub struct LiteLlmTagger {
     client: LiteLlmClient,

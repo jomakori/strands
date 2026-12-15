@@ -65,7 +65,7 @@ pub struct PairJudgement {
 /// Scores candidate pairs. `dyn` so production can use LiteLLM and tests a
 /// fake that never hits the network.
 pub trait Judge: Send + Sync {
-    /// The LiteLLM alias this judge calls (spec: `strands.cheap`).
+    /// The LiteLLM alias this judge calls (spec: `qwen3.6-35b-local`).
     fn model_alias(&self) -> &str;
 
     /// One call's worth of pairs in, one judgement per pair out, same order.

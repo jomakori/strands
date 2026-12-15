@@ -73,7 +73,7 @@ struct CountingSummarizer {
 
 impl Summarizer for CountingSummarizer {
     fn model_alias(&self) -> &str {
-        "strands.summary"
+        "gpt-6-luna"
     }
 
     fn summarize<'a>(
@@ -343,7 +343,7 @@ async fn each_preset_is_recorded_on_its_version() {
             &version["guide"], guide,
             "the recorded version carries the guide it was generated with"
         );
-        assert_eq!(version["model_alias"], "strands.summary");
+        assert_eq!(version["model_alias"], "gpt-6-luna");
     }
 
     // Every guide hashes differently, so each one minted its own version.
