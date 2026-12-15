@@ -7,7 +7,7 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -123,6 +123,7 @@ struct FakeFactory {
     /// The number a client is built to pair with, as the deploy configures it.
     configured: Mutex<Option<String>>,
     opens: AtomicUsize,
+    fail_opens: AtomicBool,
     open_delay_ms: AtomicU64,
 }
 
@@ -132,6 +133,7 @@ impl FakeFactory {
             sessions: Mutex::new(HashMap::new()),
             configured: Mutex::new(None),
             opens: AtomicUsize::new(0),
+            fail_opens: AtomicBool::new(false),
             open_delay_ms: AtomicU64::new(0),
         }
     }
@@ -159,6 +161,9 @@ impl SessionFactory for FakeFactory {
         let delay = self.open_delay_ms.load(Ordering::SeqCst);
         Box::pin(async move {
             self.opens.fetch_add(1, Ordering::SeqCst);
+            if self.fail_opens.load(Ordering::SeqCst) {
+                return Err(WhatsAppError::Transport("boom".to_owned()));
+            }
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
@@ -911,6 +916,46 @@ async fn a_parked_session_reopens_once_on_status() {
         .expect("connector row");
     assert_eq!(after.status, "connected");
     assert_eq!(after.last_error, None, "stale error is cleared");
+}
+
+#[tokio::test]
+async fn a_pair_retry_that_cannot_reopen_the_parked_session_marks_the_row_error() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let row = strands_server::whatsapp::store::connector(&harness.pool, user.id)
+        .await
+        .expect("connector row");
+    let cipher = SessionCipher::from_bytes(&[7u8; 32]).expect("valid test key");
+    strands_server::whatsapp::store::save_session(
+        &harness.pool,
+        row.id,
+        user.id,
+        &cipher,
+        b"parked",
+    )
+    .await
+    .expect("store parked session");
+    strands_server::whatsapp::store::set_status(&harness.pool, row.id, "connected", None)
+        .await
+        .expect("seed connected row");
+    harness.whatsapp.forget(user.id);
+    harness.factory.fail_opens.store(true, Ordering::SeqCst);
+
+    let status = harness.pair(&user).await;
+    harness.factory.fail_opens.store(false, Ordering::SeqCst);
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let after = strands_server::whatsapp::store::connector(&harness.pool, user.id)
+        .await
+        .expect("connector row");
+    assert_eq!(after.status, "error");
+    assert_eq!(
+        after.last_error.as_deref(),
+        Some("WhatsApp transport failed: boom"),
+        "the reopen failure is persisted before the request returns"
+    );
 }
 
 #[tokio::test]

@@ -117,7 +117,16 @@ async fn pair(
                     return Err(error.into());
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                let message = match &error {
+                    AppError::BadRequest(message) | AppError::Unavailable(message) => {
+                        message.clone()
+                    }
+                    _ => "the parked WhatsApp session could not be reopened".to_owned(),
+                };
+                store::set_status(&state.pool, row.id, "error", Some(&message)).await?;
+                return Err(error);
+            }
         }
     }
 
