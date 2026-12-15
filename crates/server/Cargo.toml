@@ -38,7 +38,7 @@ strands-core = { path = "../core" }
 thiserror = "2"
 # `rt-multi-thread`/`net`/`macros` for the server; `sync` for the wake-up notes
 # the job tests sync on, `time` for the item-boundary sleeps the runner uses.
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "fs", "signal"] }
 # `util` for `ServiceExt::oneshot`: the bundle is served by driving
 # tower-http's `ServeDir`/`ServeFile` from a handler, which is what gets the
 # content type, conditional requests and traversal refusal right (T20a).
@@ -53,8 +53,9 @@ whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7183
   "tokio-runtime",
   "tokio-native",
   "ureq-client",
-  # NOT "sqlite-storage": it pins libsqlite3-sys ^0.37 while sqlx brings 0.30,
-  # and cargo allows one package per `links = "sqlite3"` in a workspace.
+  # The durable backend. Its diesel tree resolves to the same libsqlite3-sys
+  # 0.30.1 the workspace already carried; no second links = "sqlite3" package.
+  "sqlite-storage",
 ] }
 
 [dev-dependencies]

@@ -240,5 +240,68 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .unwrap_or_else(|error| panic!("bind {bind_addr}: {error}"));
-    axum::serve(listener, router(state)).await.expect("serve");
+    let shutdown_state = state.clone();
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("serve");
+    park_sessions_for_restart(&shutdown_state).await;
+}
+
+/// Stop accepting traffic on Ctrl-C or SIGTERM, then let in-flight requests
+/// finish. Returning from this future starts the park step in `main`.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, "failed to listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+/// Save every open WhatsApp session before exit so the next process restores
+/// the device instead of reporting `needs_sign_in`. A failure leaves the old
+/// row in place rather than crashing the shutdown.
+async fn park_sessions_for_restart(state: &AppState) {
+    let Some(cipher) = state.whatsapp_cipher.as_deref() else {
+        return;
+    };
+    for (user_id, bytes) in state.whatsapp.park_all().await {
+        let row = match strands_server::whatsapp::store::connector(&state.pool, user_id).await {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(%user_id, ?error, "no connector row for parked WhatsApp session");
+                continue;
+            }
+        };
+        if let Err(error) = strands_server::whatsapp::store::save_session(
+            &state.pool,
+            row.id,
+            user_id,
+            cipher,
+            &bytes,
+        )
+        .await
+        {
+            tracing::warn!(%user_id, ?error, "failed to persist parked WhatsApp session");
+        }
+    }
 }

@@ -16,32 +16,26 @@
 //!   spawned, with [`LinkState::AwaitingScan`]; the QR / pair code arrives on
 //!   a callback and is surfaced through `state()`.
 //!
-//! ## Why the session is not durable
+//! ## Session durability
 //!
-//! `whatsapp-rust`'s only durable backend is `whatsapp-rust-sqlite-storage`,
-//! which pins `libsqlite3-sys ^0.37`. `sqlx` (already this crate's Postgres
-//! driver) resolves `sqlx-sqlite` and its `libsqlite3-sys 0.30`, and cargo
-//! permits exactly one package per `links = "sqlite3"` in a workspace — the
-//! two cannot coexist (`cargo` fails resolution, not link time). Restoring the
-//! device that way would mean dropping `sqlite` from sqlx, which no crate in
-//! this workspace asks for but the lock still carries; that is a dependency
-//! change for the whole server, not a transport detail.
-//!
-//! So this layer uses the crate's in-memory backend and `park` returns
-//! `None`: a restart drops the link and the user re-pairs. That is a real
-//! limitation, stated here rather than hidden — the moment the workspace can
-//! carry `whatsapp-rust-sqlite-storage`, `park`/`open` are the only two
-//! functions that change.
+//! The client uses `whatsapp-rust-sqlite-storage` behind a private SQLite file
+//! in the process temp directory. `park` stops the client, waits for it to
+//! release the backend, and returns the database bytes; `open(restore)` writes
+//! those bytes back before opening the store. The server seals the bytes in
+//! Postgres (`connector_secrets`) on shutdown, so a restart restores the device
+//! instead of asking for another scan. The temp file is removed as soon as the
+//! session is parked or dropped.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::DateTime;
 use strands_core::UserId;
+use uuid::Uuid;
 use whatsapp_rust::pair_code::{PairCodeOptions, PairError};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::wacore::store::InMemoryBackend;
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
 
 use super::bridge::{
@@ -263,10 +257,78 @@ pub(super) fn media_kind(message: &wa::Message) -> Option<MediaKind> {
     }
 }
 
+/// Private SQLite file holding one account's device state while the client runs.
+struct SessionFiles {
+    dir: PathBuf,
+    db: PathBuf,
+}
+
+impl SessionFiles {
+    async fn create() -> Result<Self, WhatsAppError> {
+        let dir = std::env::temp_dir().join(format!("strands-whatsapp-{}", Uuid::new_v4()));
+        create_private_dir(&dir)
+            .map_err(|error| WhatsAppError::Transport(format!("session directory: {error}")))?;
+        let db = dir.join("session.sqlite");
+        Ok(Self { dir, db })
+    }
+
+    fn url(&self) -> Result<&str, WhatsAppError> {
+        self.db
+            .to_str()
+            .ok_or_else(|| WhatsAppError::Transport("session path is not UTF-8".to_owned()))
+    }
+
+    async fn read(&self) -> std::io::Result<Vec<u8>> {
+        tokio::fs::read(&self.db).await
+    }
+
+    async fn remove(&self) {
+        if let Err(error) = tokio::fs::remove_dir_all(&self.dir).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "whatsapp session directory was not removed");
+        }
+    }
+}
+
+impl Drop for SessionFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
+}
+
+/// Open the SQLite backend, first laying down parked bytes when restoring.
+async fn open_store(
+    files: &SessionFiles,
+    restore: Option<&[u8]>,
+) -> Result<SqliteStore, WhatsAppError> {
+    if let Some(bytes) = restore {
+        tokio::fs::write(&files.db, bytes)
+            .await
+            .map_err(|error| WhatsAppError::Transport(format!("session restore: {error}")))?;
+    }
+    SqliteStore::open(files.url()?)
+        .await
+        .map_err(|error| WhatsAppError::Transport(format!("session store: {error}")))
+}
+
 /// One account's live client.
 pub struct LiveSession {
     shared: Arc<Shared>,
     handle: Mutex<Option<BotHandle>>,
+    files: SessionFiles,
 }
 
 impl WhatsAppSession for LiveSession {
@@ -368,6 +430,7 @@ impl WhatsAppSession for LiveSession {
             let _ = handle.client().logout().await;
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, handle).await;
             self.shared.mutate(LinkState::on_unlinked);
+            self.files.remove().await;
             Ok(())
         })
     }
@@ -375,12 +438,44 @@ impl WhatsAppSession for LiveSession {
     fn park(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, WhatsAppError>> {
         Box::pin(async move {
             let handle = self.handle.lock().expect("handle is never poisoned").take();
+            let mut clean = true;
             if let Some(handle) = handle {
-                let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, handle.shutdown()).await;
+                let released = handle.client().store_release();
+                match tokio::time::timeout(SHUTDOWN_TIMEOUT, handle.shutdown()).await {
+                    Ok(report) => {
+                        if !report.is_clean() {
+                            clean = false;
+                            tracing::warn!("whatsapp shutdown was not clean");
+                        }
+                    }
+                    Err(_) => {
+                        clean = false;
+                        tracing::warn!("whatsapp shutdown timed out");
+                    }
+                }
+                // The database is only checkpointed after the crate drops its
+                // last backend owner, which may outlive the run loop.
+                if tokio::time::timeout(SHUTDOWN_TIMEOUT, released.wait())
+                    .await
+                    .is_err()
+                {
+                    clean = false;
+                    tracing::warn!("whatsapp store was not released before timeout");
+                }
             }
             self.shared.mutate(LinkState::on_unlinked);
-            // Nothing to hand back: see the module note on `libsqlite3-sys`.
-            Ok(None)
+            if !clean {
+                // A half-closed database must not be restored as if intact.
+                return Ok(None);
+            }
+            match self.files.read().await {
+                Ok(bytes) => {
+                    self.files.remove().await;
+                    Ok(Some(bytes))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(WhatsAppError::Transport(format!("session park: {error}"))),
+            }
         })
     }
 }
@@ -419,11 +514,14 @@ impl SessionFactory for LiveFactory {
         restore: Option<Vec<u8>>,
     ) -> BoxFuture<'_, Result<Arc<dyn WhatsAppSession>, WhatsAppError>> {
         Box::pin(async move {
-            // A parked session never exists in this build (see the module note
-            // on `libsqlite3-sys`), so there is nothing to restore: the account
-            // pairs again. Bytes from an older build are dropped here rather
-            // than half-honoured.
-            let _ = restore;
+            let files = SessionFiles::create().await?;
+            let store = match open_store(&files, restore.as_deref()).await {
+                Ok(store) => store,
+                Err(error) => {
+                    files.remove().await;
+                    return Err(error);
+                }
+            };
 
             let shared = Arc::new(Shared::new(LinkState::AwaitingScan {
                 qr: None,
@@ -439,7 +537,7 @@ impl SessionFactory for LiveFactory {
             let history = Arc::clone(&shared);
 
             let mut builder = Bot::builder()
-                .with_backend(InMemoryBackend::new())
+                .with_backend(store)
                 .on_qr_code(move |code, timeout| {
                     let shared = Arc::clone(&qr);
                     async move {
@@ -588,6 +686,7 @@ impl SessionFactory for LiveFactory {
             Ok(Arc::new(LiveSession {
                 shared,
                 handle: Mutex::new(Some(handle)),
+                files,
             }) as Arc<dyn WhatsAppSession>)
         })
     }
@@ -853,5 +952,57 @@ mod tests {
         );
         assert!(LiveFactory::new(Some("   ".into())).pair_phone.is_none());
         assert!(LiveFactory::new(None).pair_phone.is_none());
+    }
+
+    #[tokio::test]
+    async fn park_returns_the_session_store_and_open_restores_it() {
+        use whatsapp_rust::wacore::store::traits::DeviceStore;
+
+        let files = SessionFiles::create()
+            .await
+            .expect("create session directory");
+        {
+            let store = open_store(&files, None).await.expect("open fresh store");
+            DeviceStore::create(&store).await.expect("write device row");
+            assert!(
+                DeviceStore::exists(&store).await.expect("read device row"),
+                "the fixture writes a device"
+            );
+        }
+
+        let session = LiveSession {
+            shared: Arc::new(Shared::new(LinkState::AwaitingScan {
+                qr: None,
+                pair_code: None,
+            })),
+            handle: Mutex::new(None),
+            files,
+        };
+        let parked = session
+            .park()
+            .await
+            .expect("parking succeeds")
+            .expect("park returns the store bytes");
+        assert!(
+            parked.starts_with(b"SQLite format 3\0"),
+            "the parked bytes are the SQLite database"
+        );
+
+        let restored_files = SessionFiles::create()
+            .await
+            .expect("create restore directory");
+        let restored = open_store(&restored_files, Some(&parked))
+            .await
+            .expect("restore the parked bytes");
+        assert!(
+            DeviceStore::exists(&restored)
+                .await
+                .expect("read restored device row"),
+            "the device row survived park and open"
+        );
+        assert!(
+            !session.files.dir.exists(),
+            "parking removes the private session file"
+        );
     }
 }

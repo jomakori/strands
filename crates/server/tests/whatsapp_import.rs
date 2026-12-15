@@ -991,6 +991,41 @@ async fn a_parked_session_reopens_once_on_status() {
 }
 
 #[tokio::test]
+async fn a_session_blob_round_trips_through_the_store() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let row = strands_server::whatsapp::store::connector(&harness.pool, user.id)
+        .await
+        .expect("connector row");
+    let cipher = SessionCipher::from_bytes(&[7u8; 32]).expect("valid test key");
+    let first = b"first parked session image";
+    let second = b"second parked session image";
+
+    strands_server::whatsapp::store::save_session(&harness.pool, row.id, user.id, &cipher, first)
+        .await
+        .expect("store first session");
+    assert_eq!(
+        strands_server::whatsapp::store::load_session(&harness.pool, row.id, &cipher)
+            .await
+            .expect("load first session"),
+        Some(first.to_vec())
+    );
+
+    strands_server::whatsapp::store::save_session(&harness.pool, row.id, user.id, &cipher, second)
+        .await
+        .expect("replace session");
+    assert_eq!(
+        strands_server::whatsapp::store::load_session(&harness.pool, row.id, &cipher)
+            .await
+            .expect("load replaced session"),
+        Some(second.to_vec()),
+        "the latest parked session replaces the previous one"
+    );
+}
+
+#[tokio::test]
 async fn a_pair_retry_that_cannot_reopen_the_parked_session_marks_the_row_error() {
     let Some(harness) = Harness::connect().await else {
         return;
