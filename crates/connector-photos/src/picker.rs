@@ -190,12 +190,15 @@ pub fn dedupe_key(item: &PickedItem) -> String {
     format!("photo:item:{}", item.id)
 }
 
-/// Tag hint: the caption, or nothing.
+/// Source tag every imported photo lands under, case-exact.
+pub const SOURCE_TAG: &str = "google-photos";
+
+/// Tag hint: always the source tag.
 ///
-/// A photo Google gives us no caption for gets no invented label — the importer
-/// files it under its single `Photos` strand instead of guessing from the hour.
-pub fn tag_hint(item: &PickedItem) -> Option<&str> {
-    caption(item)
+/// Captions and capture times stay in the note body; they never become
+/// grouping tags for an import.
+pub fn tag_hint(_item: &PickedItem) -> &'static str {
+    SOURCE_TAG
 }
 
 /// Note body: the caption, or a plain description, plus where it came from.
@@ -241,18 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn caption_wins_the_tag_hint() {
+    fn every_photo_uses_the_source_tag_never_its_caption() {
         assert_eq!(
             tag_hint(&item(Some("Lisbon tram"), Some(14))),
-            Some("Lisbon tram")
+            "google-photos"
         );
-    }
-
-    #[test]
-    fn a_captionless_photo_has_no_tag_hint() {
-        assert_eq!(tag_hint(&item(Some("   "), Some(14))), None);
-        assert_eq!(tag_hint(&item(None, Some(7))), None);
-        assert_eq!(tag_hint(&item(None, None)), None);
+        assert_eq!(tag_hint(&item(Some("   "), Some(14))), "google-photos");
+        assert_eq!(tag_hint(&item(None, Some(7))), "google-photos");
+        assert_eq!(tag_hint(&item(None, None)), "google-photos");
     }
 
     #[test]

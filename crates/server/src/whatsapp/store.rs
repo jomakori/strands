@@ -12,15 +12,15 @@ use uuid::Uuid;
 
 use crate::connectors::ledger;
 use crate::error::AppError;
-use crate::ingest::TagIndex;
+use crate::ingest::ensure_exact_tag;
 use crate::secrets::{CURRENT_KEY_VERSION, Opened, SecretError, SecretKey};
 use crate::whatsapp::bridge::{AllowList, ChatSummary, Jid};
 
 /// The `connectors.kind` this module owns.
 pub const CONNECTOR_KIND: &str = "whatsapp";
 
-/// Tag every imported chat's thread sits under.
-const IMPORT_TAG: &str = "WhatsApp";
+/// Exact source tag every imported message is filed under.
+const IMPORT_TAG: &str = "whatsapp";
 
 /// Seals and opens connector secrets in one account's context.
 ///
@@ -393,12 +393,10 @@ pub async fn write_messages(
     chats: &[(StoredChat, Vec<crate::whatsapp::bridge::BufferedMessage>)],
 ) -> Result<WriteOutcome, AppError> {
     let mut tx = pool.begin().await?;
-    let mut tags = TagIndex::load(&mut tx, user_id, category_id).await?;
-    let tag_id = tags.resolve(&mut tx, user_id, IMPORT_TAG).await?;
+    let tag_id = ensure_exact_tag(&mut tx, user_id, category_id, IMPORT_TAG).await?;
 
     let mut outcome = WriteOutcome::default();
     for (chat, messages) in chats {
-        let thread_id = ensure_thread(&mut tx, user_id, tag_id, chat).await?;
         let mut newest: Option<DateTime<Utc>> = None;
         for message in messages {
             if message.body.trim().is_empty() {
@@ -416,8 +414,8 @@ pub async fn write_messages(
             let inserted: Option<Uuid> = sqlx::query_scalar(
                 "INSERT INTO notes \
                     (id, user_id, tag_id, kind, body, occurred_at, source, external_id, \
-                     dedupe_key, thread_id, meta) \
-                 VALUES ($1, $2, $3, 'text', $4, $5, 'whatsapp', $6, $7, $8, $9) \
+                     dedupe_key, meta) \
+                 VALUES ($1, $2, $3, 'text', $4, $5, 'whatsapp', $6, $7, $8) \
                  ON CONFLICT (user_id, dedupe_key) DO NOTHING \
                  RETURNING id",
             )
@@ -428,7 +426,6 @@ pub async fn write_messages(
             .bind(message.sent_at)
             .bind(&message.message_id)
             .bind(&dedupe_key)
-            .bind(thread_id)
             .bind(serde_json::json!({
                 "chat_jid": chat.jid.to_string(),
                 "chat_name": chat.display_name,
@@ -437,9 +434,22 @@ pub async fn write_messages(
             }))
             .fetch_optional(&mut *tx)
             .await?;
-            if inserted.is_none() {
+            let Some(note_id) = inserted else {
                 continue;
-            }
+            };
+
+            // Every message is its own strand: a fresh thread titled from the
+            // message, holding this one note. The thread is created only after
+            // the note insert wins, so a redelivery leaves no orphan thread.
+            let thread_id =
+                insert_message_thread(&mut tx, user_id, tag_id, &note.title(), message.sent_at)
+                    .await?;
+            sqlx::query("UPDATE notes SET thread_id = $1 WHERE id = $2 AND user_id = $3")
+                .bind(thread_id)
+                .bind(note_id)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
 
             // Same transaction as the note above (T33b): a crash here rolls
             // the whole message back, never leaving a strand with no ledger
@@ -487,37 +497,46 @@ pub async fn write_messages(
     Ok(outcome)
 }
 
-/// One thread per chat, reused across imports so the chat reads as a conversation.
-async fn ensure_thread(
+/// Create the thread for one imported message, suffixing the title when an
+/// earlier strand under the same tag already uses it (threads have no unique
+/// index, so the check-and-suffix happens here).
+async fn insert_message_thread(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     tag_id: Uuid,
-    chat: &StoredChat,
+    base_title: &str,
+    at: DateTime<Utc>,
 ) -> Result<Uuid, AppError> {
-    let title = chat
-        .display_name
-        .clone()
-        .unwrap_or_else(|| chat.jid.to_string());
-    let existing: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM threads WHERE user_id = $1 AND tag_id = $2 AND title = $3 \
-         ORDER BY updated_at LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(tag_id)
-    .bind(&title)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if let Some(thread_id) = existing {
-        return Ok(thread_id);
-    }
-    let thread_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO threads (id, user_id, tag_id, title) VALUES ($1, $2, $3, $4)")
-        .bind(thread_id)
+    let mut title = base_title.to_owned();
+    let mut suffix = 1u32;
+    loop {
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM threads WHERE user_id = $1 AND tag_id = $2 AND title = $3 LIMIT 1",
+        )
         .bind(user_id)
         .bind(tag_id)
         .bind(&title)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
+        if existing.is_none() {
+            break;
+        }
+        suffix += 1;
+        title = format!("{base_title} ({suffix})");
+    }
+
+    let thread_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO threads (id, user_id, tag_id, title, source_count, updated_at) \
+         VALUES ($1, $2, $3, $4, 1, $5)",
+    )
+    .bind(thread_id)
+    .bind(user_id)
+    .bind(tag_id)
+    .bind(&title)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
     Ok(thread_id)
 }
 

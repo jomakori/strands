@@ -526,8 +526,8 @@ async fn allowlisted_chat_imports_once_and_others_never() {
     assert_eq!(report.notes_created, 0, "re-delivery must not duplicate");
     assert_eq!(note_count(&harness.pool, user.id).await, 2);
 
-    // The text reached the note, and the note is on the WhatsApp tag, so the
-    // import went through the shared tagging path rather than beside it.
+    // The text reached the note, and the note is on the whatsapp source tag, so
+    // the import went through the shared tagging path rather than beside it.
     let bodies: Vec<String> = sqlx::query_scalar(
         "SELECT body FROM notes WHERE user_id = $1 AND dedupe_key LIKE 'whatsapp:%' ORDER BY body",
     )
@@ -552,7 +552,79 @@ async fn allowlisted_chat_imports_once_and_others_never() {
     .fetch_optional(&harness.pool)
     .await
     .expect("read tag of imported notes");
-    assert_eq!(tag.as_deref(), Some("WhatsApp"));
+    assert_eq!(tag.as_deref(), Some("whatsapp"));
+}
+
+#[tokio::test]
+async fn every_message_becomes_its_own_thread_with_one_note() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+
+    session.push(vec![
+        message(ALLOWED, "S1", "Dinner at seven", 1),
+        // Same text, different message: a second strand, not a second note in
+        // the first strand, and its title must not collide.
+        message(ALLOWED, "S2", "Dinner at seven", 2),
+        message(ALLOWED, "S3", "See you there", 3),
+        message(ALLOWED, "S4", "   ", 4),
+    ]);
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED]).await,
+        StatusCode::OK
+    );
+
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK, "import failed: {report:?}");
+    assert_eq!(report.notes_created, 3, "blank message is skipped");
+
+    let threads: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT t.id, t.title, count(n.id) \
+         FROM threads t JOIN notes n ON n.thread_id = t.id \
+         JOIN tags g ON g.id = t.tag_id \
+         WHERE t.user_id = $1 AND g.name = 'whatsapp' \
+         GROUP BY t.id, t.title ORDER BY t.title",
+    )
+    .bind(user.id)
+    .fetch_all(&harness.pool)
+    .await
+    .expect("read imported threads");
+    assert_eq!(threads.len(), 3, "one thread per non-empty message");
+    assert!(
+        threads.iter().all(|(_, _, notes)| *notes == 1),
+        "each thread holds exactly one note: {threads:?}"
+    );
+    let mut titles: Vec<&str> = threads.iter().map(|(_, title, _)| title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(
+        titles,
+        vec!["Dinner at seven", "Dinner at seven (2)", "See you there"]
+    );
+
+    let tag_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tags WHERE user_id = $1 AND name = 'whatsapp'")
+            .bind(user.id)
+            .fetch_one(&harness.pool)
+            .await
+            .expect("count the source tag");
+    assert_eq!(tag_rows, 1, "tag creation is idempotent and case-exact");
+
+    // Re-delivery creates no extra note and no orphan thread.
+    session.push(vec![
+        message(ALLOWED, "S1", "Dinner at seven", 1),
+        message(ALLOWED, "S3", "See you there", 3),
+    ]);
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report.notes_created, 0);
+    let thread_count: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_one(&harness.pool)
+        .await
+        .expect("count threads");
+    assert_eq!(thread_count, 3);
 }
 
 #[tokio::test]
