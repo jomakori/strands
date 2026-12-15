@@ -328,7 +328,7 @@ fn TagCard(tag: Tag) -> Element {
 }
 
 /// The 24×24 stroked category mark, shared by chips, card eyebrows and the detail card.
-/// The inner markup is a static string from [`Category::glyph`], not user input.
+/// The inner markup is a static string from [`CategoryView::glyph`], not user input.
 #[component]
 pub(crate) fn CatGlyph(category: CategoryView, size: u8) -> Element {
     let glyph = category.glyph();

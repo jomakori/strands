@@ -17,9 +17,7 @@ use chrono::{DateTime, Utc};
 use strands_api_types::{CategorySummary, TagSummary, ThreadSummary};
 use uuid::Uuid;
 
-/// One category as the server returns it: identity, label, colour and chip order
-/// (`GET /api/v1/categories`). Owned rather than `Copy` because an account can hold any
-/// number of categories, not the five the mockup shipped with (STRD-74).
+/// One server category as the view models need it (STRD-74).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CategoryView {
     pub id: String,
@@ -44,8 +42,7 @@ impl CategoryView {
         &self.name
     }
 
-    /// Server colour when it is a literal hex value; grey otherwise so a malformed colour
-    /// can never inject extra CSS declarations through the inline style.
+    /// Server colour when it is a literal hex value; grey otherwise.
     pub fn accent(&self) -> String {
         let raw = self.color.trim();
         let hex = raw.strip_prefix('#').unwrap_or("");
@@ -56,9 +53,7 @@ impl CategoryView {
         }
     }
 
-    /// Inner markup of the 24×24 stroked glyph. The five seed categories keep their design
-    /// reference mark, matched by name case-insensitively; any other category (Photos, future)
-    /// gets one neutral tag glyph rather than a hardcoded special case.
+    /// Inner markup of the 24×24 stroked glyph; seed names keep their mark, others get a tag.
     pub fn glyph(&self) -> &'static str {
         let name = self.name.trim();
         if name.eq_ignore_ascii_case("Travel") {
@@ -77,8 +72,7 @@ impl CategoryView {
     }
 }
 
-/// Fallback used only when no server category is available to file a new row under; the
-/// grid still has something coherent to paint rather than unwrapping.
+/// Fallback for rows whose category the server did not return.
 impl Default for CategoryView {
     fn default() -> Self {
         Self {
@@ -99,16 +93,6 @@ impl From<&CategorySummary> for CategoryView {
             position: summary.position,
         }
     }
-}
-
-/// One server category by id, for the picker screens that hold a selection as an id rather
-/// than a cloned view.
-pub fn category_view(categories: &[CategorySummary], id: Option<Uuid>) -> Option<CategoryView> {
-    let id = id?;
-    categories
-        .iter()
-        .find(|row| row.id == id)
-        .map(CategoryView::from)
 }
 
 /// One place a card can chip: id to open, name to read.
@@ -208,8 +192,7 @@ pub fn home_rows(
     rows
 }
 
-/// Every server category, in chip order (position ascending): the home chip bar draws one chip
-/// per category the server returns, including a category no tag has used yet (STRD-74).
+/// Every server category, ordered by server position for the home chip bar (STRD-74).
 pub fn chip_order(categories: &[CategorySummary]) -> Vec<CategoryView> {
     let mut views: Vec<CategoryView> = categories.iter().map(CategoryView::from).collect();
     views.sort_by_key(|view| view.position);
