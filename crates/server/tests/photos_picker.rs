@@ -501,16 +501,25 @@ async fn three_picked_items_become_three_notes_with_durable_thumbnails() {
         );
     }
 
-    // The caption wins the tag hint, so the two captioned items share a tag.
+    // Every picked photo lands under the case-exact google-photos source tag;
+    // the caption stays in the note body and never becomes a tag.
     let tag: (String, i64) = sqlx::query_as(
         "SELECT t.name, count(*) FROM notes n JOIN tags t ON t.id = n.tag_id \
-          WHERE n.user_id = $1 AND t.name = 'Sunrise over the bay' GROUP BY t.name",
+          WHERE n.user_id = $1 AND t.name = 'google-photos' GROUP BY t.name",
     )
     .bind(user.id)
     .fetch_one(&harness.pool)
     .await
-    .expect("the caption became a tag");
-    assert_eq!(tag.1, 2, "both captioned items share the caption tag");
+    .expect("every photo is filed under google-photos");
+    assert_eq!(tag.1, 3, "all three photos share the source tag");
+    let caption_tags: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tags WHERE user_id = $1 AND name = 'Sunrise over the bay'",
+    )
+    .bind(user.id)
+    .fetch_one(&harness.pool)
+    .await
+    .expect("count caption tags");
+    assert_eq!(caption_tags, 0, "a caption is not a grouping tag");
 
     assert_eq!(
         harness

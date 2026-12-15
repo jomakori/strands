@@ -147,7 +147,7 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
     let needle = query().trim().to_lowercase();
     let visible: Vec<WhatsAppChat> = chats
         .iter()
-        .filter(|chat| needle.is_empty() || display_name(chat).to_lowercase().contains(&needle))
+        .filter(|chat| matches_search(chat, &needle))
         .cloned()
         .collect();
 
@@ -193,7 +193,13 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
     rsx! {
         div { class: "whatsapp-picker", "data-testid": "whatsapp-chat-picker",
             h2 { class: "whatsapp-picker-title", "Choose the conversations to import" }
-            p { class: "whatsapp-picker-count", "data-testid": "wa-chat-count", "{chats.len()} conversations" }
+            p { class: "whatsapp-picker-count", "data-testid": "wa-chat-count",
+                if needle.is_empty() {
+                    "{chats.len()} conversations"
+                } else {
+                    "{visible.len()} of {chats.len()} conversations"
+                }
+            }
 
             if chats.is_empty() {
                 div {
@@ -210,8 +216,8 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
                     class: "whatsapp-picker-search",
                     r#type: "search",
                     "data-testid": "wa-chat-search",
-                    placeholder: "Search by name",
-                    "aria-label": "Search conversations",
+                    placeholder: "Search by name or number",
+                    "aria-label": "Search conversations by name or number",
                     value: "{query}",
                     oninput: move |event| query.set(event.value()),
                 }
@@ -237,15 +243,25 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
                         class: "button",
                         r#type: "button",
                         "data-testid": "wa-chat-clear",
+                        disabled: ticked == 0,
                         onclick: move |_| checked.set(HashSet::new()),
-                        "Clear"
+                        "Clear selection"
+                    }
+                    if !needle.is_empty() {
+                        button {
+                            class: "button",
+                            r#type: "button",
+                            "data-testid": "wa-chat-clear-search",
+                            onclick: move |_| query.set(String::new()),
+                            "Clear search"
+                        }
                     }
                 }
 
                 if visible.is_empty() {
                     EmptyNotice {
                         title: "No conversations match that search.".to_owned(),
-                        hint: "Try a different name, or clear the search.".to_owned(),
+                        hint: "Try a different name or number, or clear the search.".to_owned(),
                     }
                 } else {
                     div { class: "whatsapp-chat-list", role: "group", "aria-label": "Conversations",
@@ -422,6 +438,68 @@ fn display_name(chat: &WhatsAppChat) -> String {
     chat.display_name
         .clone()
         .unwrap_or_else(|| chat.jid.split('@').next().unwrap_or(&chat.jid).to_owned())
+}
+
+/// Match a conversation by display name, JID, or phone digits.
+///
+/// Digits match direct chats only: a query like `555` should find the phone
+/// number, not a group whose internal id happens to contain it.
+fn matches_search(chat: &WhatsAppChat, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if display_name(chat).to_lowercase().contains(needle) {
+        return true;
+    }
+    if chat.jid.to_lowercase().contains(needle) {
+        return true;
+    }
+    let digits: String = needle.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() || chat.is_group {
+        return false;
+    }
+    let jid_digits: String = chat.jid.chars().filter(char::is_ascii_digit).collect();
+    jid_digits.contains(&digits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(jid: &str, name: Option<&str>, is_group: bool) -> WhatsAppChat {
+        WhatsAppChat {
+            jid: jid.to_owned(),
+            display_name: name.map(str::to_owned),
+            is_group,
+            member_count: 0,
+            buffered_messages: 0,
+            allowed: false,
+        }
+    }
+
+    #[test]
+    fn search_matches_name_and_phone_digits() {
+        let ana = chat("15550100@s.whatsapp.net", Some("Ana Lima"), false);
+        assert!(matches_search(&ana, "ana"));
+        assert!(matches_search(&ana, "lima"));
+        assert!(matches_search(&ana, "15550100"));
+        assert!(matches_search(&ana, "+1 555 0100"));
+        assert!(!matches_search(&ana, "bob"));
+    }
+
+    #[test]
+    fn search_matches_a_name_or_numberless_jid_query() {
+        let unnamed = chat("15550200@s.whatsapp.net", None, false);
+        assert!(matches_search(&unnamed, "15550200"));
+        assert!(matches_search(&unnamed, "s.whatsapp.net"));
+    }
+
+    #[test]
+    fn digit_search_does_not_hit_group_ids() {
+        let group = chat("123456789@g.us", Some("Family"), true);
+        assert!(matches_search(&group, "family"));
+        assert!(!matches_search(&group, "123456789"));
+    }
 }
 
 /// The jid add-by-number just created: whichever jid the fresh snapshot has

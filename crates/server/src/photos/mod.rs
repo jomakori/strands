@@ -43,7 +43,7 @@ use sqlx::{Postgres, Transaction};
 use strands_api_types::{PhotoPickResult, PhotoPickState, PhotoSession, PickedPhoto};
 use strands_connector_photos::picker::BASE_URL_WINDOW_MINUTES;
 use strands_connector_photos::{
-    PhotosError, PickedItem, PickerApi, PickerSession, Thumbnail, dedupe_key, note_body, tag_hint,
+    PhotosError, PickedItem, PickerApi, PickerSession, SOURCE_TAG, Thumbnail, dedupe_key, note_body,
 };
 use strands_core::{Note, NoteKind, Source};
 use uuid::Uuid;
@@ -52,7 +52,7 @@ use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::connectors::ledger;
 use crate::error::AppError;
-use crate::ingest::{TagIndex, load_tag_summaries};
+use crate::ingest::{ensure_exact_tag, load_tag_summaries};
 
 /// `connectors.kind` for this lane; also the `source` label stored in meta.
 /// `pub(crate)` so the connector's status check reads the same row this lane
@@ -68,10 +68,6 @@ pub(crate) const CONNECTOR_KIND: &str = "google_photos";
 const LEDGER_CONNECTOR: &str = "photos";
 /// Appended to `notes.meta` so a note can be traced back to its pick.
 const IMPORT_LABEL: &str = "google_photos_picker";
-
-/// Category and tag a captionless pick lands in, created on first use.
-const PICKED_PHOTOS_NAME: &str = "Photos";
-const PICKED_PHOTOS_COLOR: &str = "#7aa2f7";
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -351,7 +347,6 @@ async fn import_items(
     let mut skipped = 0usize;
     let mut tag_ids: Vec<Uuid> = Vec::new();
     let mut picked: Vec<PickedPhoto> = Vec::new();
-    let mut index: Option<TagIndex> = None;
     let mut photos_tag_id: Option<Uuid> = None;
     let mut originals: Vec<(Uuid, String)> = Vec::new();
 
@@ -395,23 +390,7 @@ async fn import_items(
         };
 
         let mut tx = state.pool.begin().await?;
-        let tag_id = match tag_hint(item) {
-            Some(caption) => {
-                let index = match index.as_mut() {
-                    Some(index) => index,
-                    None => {
-                        let category_id = category_id.ok_or_else(|| {
-                            AppError::BadRequest(
-                                "no category exists to file a new tag under".into(),
-                            )
-                        })?;
-                        index.insert(TagIndex::load(&mut tx, user_id, category_id).await?)
-                    }
-                };
-                index.resolve(&mut tx, user_id, caption).await?
-            }
-            None => photos_tag(&mut tx, user_id, &mut photos_tag_id).await?,
-        };
+        let tag_id = photos_tag(&mut tx, user_id, category_id, &mut photos_tag_id).await?;
         if !tag_ids.contains(&tag_id) {
             tag_ids.push(tag_id);
         }
@@ -506,39 +485,20 @@ async fn store_original(
     }
 }
 
-/// The one strand captionless photos land in, created on first use.
+/// The one source tag every picked photo lands under, created on first use in
+/// the user's first category. Captions and clock hints never become tags.
 async fn photos_tag(
-    conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conn: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
+    category_id: Option<Uuid>,
     cached: &mut Option<Uuid>,
 ) -> Result<Uuid, AppError> {
     if let Some(tag_id) = *cached {
         return Ok(tag_id);
     }
-    let category_id: Uuid =
-        match sqlx::query_scalar("SELECT id FROM categories WHERE user_id = $1 AND name = $2")
-            .bind(user_id)
-            .bind(PICKED_PHOTOS_NAME)
-            .fetch_optional(&mut **conn)
-            .await?
-        {
-            Some(id) => id,
-            None => {
-                sqlx::query_scalar(
-                    "INSERT INTO categories (id, user_id, name, color, position) VALUES \
-                 ($1, $2, $3, $4, (SELECT coalesce(max(position), -1) + 1 FROM categories \
-                  WHERE user_id = $2)) RETURNING id",
-                )
-                .bind(Uuid::new_v4())
-                .bind(user_id)
-                .bind(PICKED_PHOTOS_NAME)
-                .bind(PICKED_PHOTOS_COLOR)
-                .fetch_one(&mut **conn)
-                .await?
-            }
-        };
-    let mut index = TagIndex::load(conn, user_id, category_id).await?;
-    let tag_id = index.resolve(conn, user_id, PICKED_PHOTOS_NAME).await?;
+    let category_id = category_id
+        .ok_or_else(|| AppError::BadRequest("no category exists to file a new tag under".into()))?;
+    let tag_id = ensure_exact_tag(conn, user_id, category_id, SOURCE_TAG).await?;
     *cached = Some(tag_id);
     Ok(tag_id)
 }

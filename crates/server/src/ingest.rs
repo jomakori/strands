@@ -334,6 +334,41 @@ impl TagIndex {
     }
 }
 
+/// The id of the tag named exactly `name`, creating it on first use.
+///
+/// Importers file everything under a fixed source tag (`whatsapp`,
+/// `google-photos`) instead of model-derived labels. Matching on the exact
+/// name keeps that slug case-exact, and the lookup-before-insert makes repeat
+/// imports reuse the same row. Unlike [`TagIndex`] this ignores
+/// normalization, so an old `WhatsApp` tag cannot rename the slug.
+pub(crate) async fn ensure_exact_tag(
+    conn: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    category_id: Uuid,
+    name: &str,
+) -> Result<Uuid, AppError> {
+    if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM tags WHERE user_id = $1 AND name = $2 ORDER BY created_at LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(name)
+    .fetch_optional(&mut **conn)
+    .await?
+    {
+        return Ok(id);
+    }
+
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO tags (id, user_id, category_id, name) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(user_id)
+        .bind(category_id)
+        .bind(name)
+        .execute(&mut **conn)
+        .await?;
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
