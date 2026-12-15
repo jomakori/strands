@@ -606,7 +606,7 @@ button {
   }
 
   .top-row {
-    grid-template-columns: 1fr minmax(0, 560px) 1fr;
+    grid-template-columns: minmax(max-content, 1fr) minmax(0, 560px) minmax(max-content, 1fr);
     padding-left: 24px;
     padding-right: 24px;
   }

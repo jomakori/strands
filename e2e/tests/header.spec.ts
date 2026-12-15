@@ -387,4 +387,41 @@ test.describe("header: view selector and account menu", () => {
     expect(overflow).toBeLessThanOrEqual(0);
     await expect(page.locator('#acctMenu [data-m="signout"]')).toBeInViewport();
   });
+
+  // Keep .brand, the search pill and .top-tools in separate columns at every header width.
+  test("the header row never overlaps its own controls", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-1440", "viewport is overridden per width below");
+
+    await page.goto("/");
+    await expect(page.locator("#grid [data-tag-id]").first()).toBeVisible();
+
+    const overlaps = (a: { x: number; width: number }, b: { x: number; width: number }) =>
+      a.x < b.x + b.width && a.x + a.width > b.x;
+
+    for (const width of [320, 390, 700, 768, 800, 900, 1024, 1312, 1440]) {
+      await page.setViewportSize({ width, height: 1000 });
+      const brand = await page.locator(".brand").boundingBox();
+      const search = await page.locator(".search-trigger").boundingBox();
+      const tools = await page.locator(".top-tools").boundingBox();
+      expect(brand, `.brand has no box at ${width}px`).not.toBeNull();
+      expect(search, `.search-trigger has no box at ${width}px`).not.toBeNull();
+      expect(tools, `.top-tools has no box at ${width}px`).not.toBeNull();
+
+      expect(overlaps(brand!, search!), `.brand overlaps .search-trigger at ${width}px`).toBe(
+        false,
+      );
+      expect(overlaps(search!, tools!), `.search-trigger overlaps .top-tools at ${width}px`).toBe(
+        false,
+      );
+
+      const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(
+        scrollWidth,
+        `page scrolls horizontally at ${width}px: ${scrollWidth}px content in a ${clientWidth}px viewport`,
+      ).toBeLessThanOrEqual(clientWidth);
+    }
+  });
 });
