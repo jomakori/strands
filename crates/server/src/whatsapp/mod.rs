@@ -108,19 +108,16 @@ async fn pair(
         // of asking the user to scan again; with nothing parked, open fresh
         // here because pairing is the one action allowed to start a brand
         // new link (status polling must not).
-        let open_result = match reopen_parked(&state, user.id, row.id, Some(cipher)).await {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => state
-                .whatsapp
-                .connect(user.id, None)
-                .await
-                .map(|_| ())
-                .map_err(AppError::from),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = open_result {
-            store::set_status(&state.pool, row.id, "error", Some(&error.to_string())).await?;
-            return Err(error);
+        match reopen_parked(&state, user.id, row.id, Some(cipher)).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if let Err(error) = state.whatsapp.connect(user.id, None).await {
+                    store::set_status(&state.pool, row.id, "error", Some(&error.to_string()))
+                        .await?;
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
 

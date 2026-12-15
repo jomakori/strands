@@ -853,9 +853,15 @@ async fn a_parked_session_reopens_once_on_status() {
         .await
         .expect("connector row");
     let cipher = SessionCipher::from_bytes(&[7u8; 32]).expect("valid test key");
-    strands_server::whatsapp::store::save_session(&harness.pool, row.id, user.id, &cipher, b"parked")
-        .await
-        .expect("store parked session");
+    strands_server::whatsapp::store::save_session(
+        &harness.pool,
+        row.id,
+        user.id,
+        &cipher,
+        b"parked",
+    )
+    .await
+    .expect("store parked session");
     strands_server::whatsapp::store::set_status(
         &harness.pool,
         row.id,
