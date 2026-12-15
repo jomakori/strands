@@ -7,7 +7,7 @@ use super::{CandidatePair, Judge, PairJudgement, build_judge_prompt, parse_judge
 /// LiteLLM alias judging calls, and only judging calls (ticket T10). The same
 /// alias as tagging: judging a handful of tag pairs is the same amount of work
 /// as tagging a batch of notes.
-pub const JUDGE_MODEL_ALIAS: &str = "strands.cheap";
+pub const JUDGE_MODEL_ALIAS: &str = "qwen3.6-35b-local";
 
 pub struct LiteLlmJudge {
     client: LiteLlmClient,

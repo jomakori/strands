@@ -230,7 +230,7 @@ async function stubPendingSummary(page: Page) {
     version: 1,
     body: "Placeholder proposal.",
     guide: { kind: "shorter" },
-    model_alias: "strands.summary",
+    model_alias: "gpt-6-luna",
     state: "proposed",
     created_at: "2026-03-01T09:00:00Z",
   };

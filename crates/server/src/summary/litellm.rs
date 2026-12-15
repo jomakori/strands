@@ -7,7 +7,7 @@ use crate::llm::LiteLlmClient;
 use super::{BoxFuture, SummarizeError, Summarizer};
 
 /// LiteLLM alias every version generated this way is recorded with.
-pub const SUMMARY_MODEL_ALIAS: &str = "strands.summary";
+pub const SUMMARY_MODEL_ALIAS: &str = "gpt-6-luna";
 
 /// Talks to a LiteLLM deployment configured by `LITELLM_BASE_URL` and
 /// `LITELLM_MASTER_KEY` (spec: secrets come from the environment, never code).

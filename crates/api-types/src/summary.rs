@@ -126,7 +126,7 @@ mod tests {
             version: 3,
             body: "Three trips to Tokyo, mostly about trains.".to_owned(),
             guide: SummaryGuide::Shorter,
-            model_alias: "strands.summary".to_owned(),
+            model_alias: "gpt-6-luna".to_owned(),
             state: SummaryState::Edited,
             created_at: Utc::now(),
         };

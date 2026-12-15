@@ -25,7 +25,7 @@ use strands_server::tagging::{TagItem, Tagger};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const MODEL_ALIAS: &str = "strands.cheap";
+const MODEL_ALIAS: &str = "qwen3.6-35b-local";
 
 /// Answers every item with one of `names`, cycling, and records each batch.
 struct RotatingTagger {
