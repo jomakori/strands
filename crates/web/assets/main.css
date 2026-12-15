@@ -396,6 +396,8 @@ button {
   gap: 14px;
   min-height: 48px;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   justify-self: start;
   border-radius: 16px;
   color: var(--fg);
@@ -427,6 +429,10 @@ button {
 }
 
 .brand-word b {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-family: var(--font-display);
   font-size: 24px;
   font-weight: 700;
@@ -606,7 +612,7 @@ button {
   }
 
   .top-row {
-    grid-template-columns: 1fr minmax(0, 560px) 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 560px) minmax(0, 1fr);
     padding-left: 24px;
     padding-right: 24px;
   }

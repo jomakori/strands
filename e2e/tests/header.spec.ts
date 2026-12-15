@@ -387,4 +387,37 @@ test.describe("header: view selector and account menu", () => {
     expect(overflow).toBeLessThanOrEqual(0);
     await expect(page.locator('#acctMenu [data-m="signout"]')).toBeInViewport();
   });
+
+  // STRD-75: PR #91 only fixed <=430px; .top-row's tablet/portrait grid (700-1023px) let an
+  // unconstrained .brand column overlap the centred .search-trigger pill. One project runs this
+  // (viewport gets overridden per-width below) so the widths aren't duplicated across projects.
+  test("the brand never overlaps the search pill at tablet/portrait widths", async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-1440", "viewport is overridden per width below");
+
+    await page.goto("/");
+    await expect(page.locator("#grid [data-tag-id]").first()).toBeVisible();
+
+    for (const width of [390, 700, 768, 900, 1024]) {
+      await page.setViewportSize({ width, height: 1000 });
+      const brand = await page.locator(".brand").boundingBox();
+      const search = await page.locator(".search-trigger").boundingBox();
+      expect(brand, `.brand has no box at ${width}px`).not.toBeNull();
+      expect(search, `.search-trigger has no box at ${width}px`).not.toBeNull();
+
+      const intersects =
+        brand!.x < search!.x + search!.width && brand!.x + brand!.width > search!.x;
+      expect(intersects, `.brand overlaps .search-trigger at ${width}px`).toBe(false);
+
+      const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(
+        scrollWidth,
+        `page scrolls horizontally at ${width}px: ${scrollWidth}px content in a ${clientWidth}px viewport`,
+      ).toBeLessThanOrEqual(clientWidth);
+    }
+  });
 });
