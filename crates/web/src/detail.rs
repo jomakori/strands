@@ -561,6 +561,7 @@ fn SummaryCard(tag_id: String) -> Element {
     let mut selected = use_signal(|| GuideChoice::Shorter);
     let mut freeform = use_signal(String::new);
     let mut busy = use_signal(|| false);
+    let mut auto_attempted = use_signal(|| None::<Uuid>);
     let mut notice = use_signal(|| None::<String>);
     // The request a failed notice came from, kept so the notice can offer the same call
     // again rather than only describing it.
@@ -585,16 +586,16 @@ fn SummaryCard(tag_id: String) -> Element {
         match api::summary_history(id).await {
             Ok(history) => {
                 history_error.set(None);
-                history_loading.set(false);
                 versions.set(history.versions);
                 approved.set(history.approved_version_id);
+                history_loading.set(false);
             }
             Err(error) => {
-                history_loading.set(false);
                 history_error.set(Some(format!(
                     "Summary history unavailable: {}",
                     crate::state::describe(&error)
                 )));
+                history_loading.set(false);
             }
         }
     });
@@ -655,6 +656,7 @@ fn SummaryCard(tag_id: String) -> Element {
             return;
         }
 
+        auto_attempted.set(Some(id));
         busy.set(true);
         notice.set(None);
         retry.set(None);
@@ -770,6 +772,25 @@ fn SummaryCard(tag_id: String) -> Element {
             }
             _ => {}
         }
+    });
+
+    // First open of a tag without a proposal asks the server for one summary.
+    use_effect(move || {
+        let Some(id) = tag_uuid else {
+            return;
+        };
+        if history_loading() || history_error().is_some() || busy() {
+            return;
+        }
+        if auto_attempted() == Some(id) {
+            return;
+        }
+        if pending_of(&versions.read(), approved()).is_some() {
+            auto_attempted.set(Some(id));
+            return;
+        }
+        auto_attempted.set(Some(id));
+        run.call(false);
     });
 
     rsx! {

@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
+import { awaitSplashGone } from "../support/splash";
+
 // Runs against the release Wasm bundle CI builds (see home.spec.ts), so the API is
 // stubbed: a generated summary is a proposal until the card approves it. Covers T8 —
 // approve commits, discard drops, edit records a new version, and A / D / H stay on
@@ -22,6 +24,7 @@ type Version = {
 type Stub = {
   versions: Version[];
   approved: string | null;
+  generated: { guide: { kind: string }; force: boolean }[];
   proposal: (body: string) => Version;
 };
 
@@ -45,6 +48,7 @@ async function stubReviewApi(
 ): Promise<Stub> {
   const stub: Stub = {
     ...initial,
+    generated: [],
     proposal: (body: string) => version(stub.versions.length + 1, body, "proposed"),
   };
 
@@ -56,6 +60,21 @@ async function stubReviewApi(
 
   await page.route("**/api/v1/tags/*/summary/history", async (route) => {
     await route.fulfill({ json: await history() });
+  });
+
+  await page.route("**/api/v1/tags/*/summary", async (route) => {
+    const request = route.request().postDataJSON() as {
+      guide: { kind: string };
+      force: boolean;
+    };
+    stub.generated.push(request);
+    if (!request.force && stub.versions.length > 0) {
+      await route.fulfill({ json: stub.versions[0] });
+      return;
+    }
+    const proposal = stub.proposal("Three trips to Tokyo, mostly trains.");
+    stub.versions = [proposal, ...stub.versions];
+    await route.fulfill({ json: proposal });
   });
 
   await page.route("**/api/v1/tags/*/summary/*/approve", async (route) => {
@@ -100,6 +119,33 @@ async function openCard(page: Page, pending = true) {
 }
 
 test.describe("summary review", () => {
+  test("opening a tag without a summary requests one automatically", async ({
+    page,
+  }, testInfo) => {
+    const stub = await stubReviewApi(page, { versions: [], approved: null });
+    await openCard(page);
+
+    await expect(page.locator("#summary-pending-body")).toHaveText(
+      "Three trips to Tokyo, mostly trains.",
+    );
+    expect(stub.generated).toEqual([
+      { guide: { kind: "shorter" }, force: false },
+    ]);
+    expect(stub.versions).toHaveLength(1);
+
+    await awaitSplashGone(page);
+    await page.screenshot({
+      path: `../docs/media/ui/summary-auto-open-${testInfo.project.name}.png`,
+      fullPage: true,
+    });
+
+    await page.goto("/");
+    await page.locator("#grid [data-tag-id]").first().click();
+    await expect(page.locator("#summary-pending")).toBeVisible();
+    expect(stub.generated).toHaveLength(1);
+    expect(stub.versions).toHaveLength(1);
+  });
+
   test("approving a proposal commits it and it survives a reload", async ({
     page,
   }) => {
