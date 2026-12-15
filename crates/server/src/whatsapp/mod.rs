@@ -378,12 +378,12 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
     let mut session = state.whatsapp.session(user_id);
 
     // Reopen the parked session before concluding a connected row is dead.
-    if session.is_none() && row.status == "connected" {
-        if let Ok(Some(live)) =
+    if session.is_none()
+        && row.status == "connected"
+        && let Ok(Some(live)) =
             reopen_parked(state, user_id, row.id, state.whatsapp_cipher.as_deref()).await
-        {
-            session = Some(live);
-        }
+    {
+        session = Some(live);
     }
 
     let state_snapshot = session
