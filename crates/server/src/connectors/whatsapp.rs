@@ -14,9 +14,10 @@
 //! * with no `STRANDS_SECRET_KEY` there is no cipher, so no session can be
 //!   stored: the row says exactly that instead of offering a link that cannot
 //!   work.
-//! * a link that the process no longer holds (a restart drops the in-memory
-//!   transport) is `NeedsSignIn`, never `Connected`: the phone must be paired
-//!   again, and the row says so by being a sign-in row.
+//! * a link whose stored session has been parked is re-opened by the bridge;
+//!   only an account with no parked session left is `NeedsSignIn`. That state
+//!   means the phone must be paired again, and the row says so by being a
+//!   sign-in row.
 
 use std::sync::Arc;
 

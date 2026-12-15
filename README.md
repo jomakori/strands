@@ -213,10 +213,11 @@ Three properties are enforced in code, not convention:
   `(user_id, dedupe_key)` index, inserted `ON CONFLICT DO NOTHING`, so a
   redelivery or a second "Sync now" inserts nothing twice.
 
-The session is **in memory**: a restart means re-scanning the QR. The durable
-backend (`whatsapp-rust-sqlite-storage`) pins `libsqlite3-sys ^0.37` while
-`sqlx` resolves 0.30, and cargo allows one package per `links = "sqlite3"` per
-workspace; both cannot be linked. `live.rs` documents this where it matters.
+The session is **durable across a graceful restart**: `live.rs` runs the client on
+`whatsapp-rust-sqlite-storage`, parks the database bytes on shutdown, and the
+server seals them in Postgres (`connector_secrets`). The next process restores
+the device and reconnects without another QR scan. An abrupt kill between parks
+still loses the latest device updates; `live.rs` documents the store lifecycle.
 
 The toolchain is pinned in `rust-toolchain.toml` (stable plus the
 `wasm32-unknown-unknown` target); `rustup` installs it on first use in this directory.
