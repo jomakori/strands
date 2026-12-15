@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::api::{self, ApiError};
 use crate::compose::{NewStrandFab, NewStrandSheet};
 use crate::constellation::ConstellationGraph;
-use crate::data::{self, Category, Tag};
+use crate::data::{self, CategoryView, Tag};
 use crate::keys::{self, Shortcuts};
 use crate::nav::TopRow;
 use crate::pull::{self, Drag, Pull};
@@ -47,12 +47,15 @@ pub enum Phase {
 #[derive(Clone, Copy)]
 pub struct HomeLoad {
     pub phase: Signal<Phase>,
+    /// The caller's categories in chip order, straight from `GET /api/v1/categories`.
+    pub categories: Signal<Vec<CategoryView>>,
 }
 
 /// Read the grid once, at app start, and hand every route the handle to it.
 pub fn install(grid: Signal<Vec<Tag>>) -> HomeLoad {
     let load = HomeLoad {
         phase: use_signal(|| Phase::Loading),
+        categories: use_signal(Vec::new),
     };
     use_hook(|| read(grid, load));
     load
@@ -64,13 +67,14 @@ pub fn retry(grid: Signal<Vec<Tag>>, load: HomeLoad) {
 }
 
 /// One read of the server's rows into the grid.
-fn read(mut grid: Signal<Vec<Tag>>, load: HomeLoad) {
+fn read(mut grid: Signal<Vec<Tag>>, mut load: HomeLoad) {
     let mut phase = load.phase;
     spawn(async move {
         phase.set(Phase::Loading);
         match fetch().await {
-            Ok(rows) => {
+            Ok((rows, categories)) => {
                 grid.set(rows);
+                load.categories.set(categories);
                 phase.set(Phase::Ready);
             }
             // The gate already took over: an error panel behind a sign-in screen would only
@@ -84,7 +88,7 @@ fn read(mut grid: Signal<Vec<Tag>>, load: HomeLoad) {
 /// The three reads the grid needs. Categories come first because a row without a category has
 /// no chip to sit under; the thread previews are advisory, so one failed preview read thins a
 /// card instead of failing the surface.
-async fn fetch() -> Result<Vec<Tag>, ApiError> {
+async fn fetch() -> Result<(Vec<Tag>, Vec<CategoryView>), ApiError> {
     let categories: Vec<CategorySummary> = api::list_categories().await?;
     let tags: Vec<TagSummary> = api::list_tags().await?;
 
@@ -96,7 +100,8 @@ async fn fetch() -> Result<Vec<Tag>, ApiError> {
         }
     }
 
-    Ok(data::home_rows(&tags, &categories, &threads, data::now()))
+    let rows = data::home_rows(&tags, &categories, &threads, data::now());
+    Ok((rows, data::chip_order(&categories)))
 }
 
 /// The whole home screen. Reads the grid through the context signal, so a note captured on
@@ -105,7 +110,8 @@ async fn fetch() -> Result<Vec<Tag>, ApiError> {
 pub fn HomeView() -> Element {
     let grid = use_context::<Grid>().0;
     let load = use_context::<HomeLoad>();
-    let active = use_signal(Vec::<Category>::new);
+    let active = use_signal(Vec::<String>::new);
+    let categories = (load.categories)();
 
     let phase = load.phase;
     let all = grid();
@@ -137,8 +143,8 @@ pub fn HomeView() -> Element {
                             class: "filter-row",
                             role: "group",
                             "aria-label": "Filter tags by category",
-                            for category in Category::ALL {
-                                Chip { key: "{category.key()}", category, active }
+                            for category in categories.iter() {
+                                Chip { key: "{category.id}", category: category.clone(), active }
                             }
                         }
                         div { class: "head-line",
@@ -248,8 +254,8 @@ fn FirstRunNotice() -> Element {
 /// One category chip. Additive toggle: pressing it adds or removes that category from the
 /// selection, and an empty selection shows everything.
 #[component]
-fn Chip(category: Category, active: Signal<Vec<Category>>) -> Element {
-    let pressed = active.read().contains(&category);
+fn Chip(category: CategoryView, active: Signal<Vec<String>>) -> Element {
+    let pressed = active.read().contains(&category.id);
 
     rsx! {
         button {
@@ -258,8 +264,8 @@ fn Chip(category: Category, active: Signal<Vec<Category>>) -> Element {
             "data-chip": "{category.key()}",
             style: "--cat: {category.accent()};",
             "aria-pressed": if pressed { "true" } else { "false" },
-            onclick: move |_| toggle(active, category),
-            CatGlyph { category, size: 18 }
+            onclick: { let id = category.id.clone(); move |_| toggle(active, id.clone()) },
+            CatGlyph { category: category.clone(), size: 18 }
             span { "{category.label()}" }
         }
     }
@@ -284,7 +290,7 @@ fn TagCard(tag: Tag) -> Element {
             "data-cat": tag.category.key(),
             to: Route::TagDetail { tag_id: tag.id.to_string() },
             div { class: "cat-row",
-                CatGlyph { category: tag.category, size: 18 }
+                CatGlyph { category: tag.category.clone(), size: 18 }
                 span { class: "cat-name", "{tag.category.label()}" }
                 span { class: "pips", "aria-hidden": "true",
                     for step in 1..=data::PIPS {
@@ -324,7 +330,8 @@ fn TagCard(tag: Tag) -> Element {
 /// The 24×24 stroked category mark, shared by chips, card eyebrows and the detail card.
 /// The inner markup is a static string from [`Category::glyph`], not user input.
 #[component]
-pub(crate) fn CatGlyph(category: Category, size: u8) -> Element {
+pub(crate) fn CatGlyph(category: CategoryView, size: u8) -> Element {
+    let glyph = category.glyph();
     rsx! {
         svg {
             class: "glyph",
@@ -337,20 +344,20 @@ pub(crate) fn CatGlyph(category: Category, size: u8) -> Element {
             stroke_linecap: "round",
             stroke_linejoin: "round",
             "aria-hidden": "true",
-            dangerous_inner_html: category.glyph(),
+            dangerous_inner_html: glyph,
         }
     }
 }
 
 /// Add or remove a category from the selection. Pure client state — the grid re-renders,
 /// the document does not reload.
-fn toggle(mut active: Signal<Vec<Category>>, category: Category) {
+fn toggle(mut active: Signal<Vec<String>>, category_id: String) {
     let mut selected = active.write();
-    match selected.iter().position(|chosen| *chosen == category) {
+    match selected.iter().position(|chosen| *chosen == category_id) {
         Some(index) => {
             selected.remove(index);
         }
-        None => selected.push(category),
+        None => selected.push(category_id),
     }
 }
 
