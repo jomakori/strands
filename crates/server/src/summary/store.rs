@@ -5,6 +5,8 @@
 //! `DATABASE_URL`. The user id is always a parameter, never assumed, so every
 //! query here is auditable the same way `auth::store`'s are.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use strands_api_types::SummaryState as WireState;
@@ -12,6 +14,7 @@ use strands_api_types::SummaryVersion;
 use strands_core::{SummaryPreset, SummaryState, TagId, UserId};
 use uuid::Uuid;
 
+use super::prompt::StrandNotes;
 use super::{guide_columns, guide_from_columns};
 use strands_api_types::SummaryGuide;
 
@@ -105,7 +108,9 @@ pub async fn tag_exists_for_user(
 
 /// Every note body under a tag, in a stable order so the same notes always
 /// hash identically (the `id` tiebreaker makes the order deterministic even
-/// when several notes share an `occurred_at`).
+/// when several notes share an `occurred_at`). Used only for the source
+/// hash — prompt building uses [`fetch_strand_notes`] instead, which keeps
+/// each strand's notes together rather than one flat chronological list.
 pub async fn fetch_note_bodies(
     pool: &PgPool,
     tag_id: TagId,
@@ -119,6 +124,64 @@ pub async fn fetch_note_bodies(
     .bind(user_id)
     .fetch_all(pool)
     .await
+}
+
+/// A tag's notes grouped by strand (ticket STRD-79): every note that shares
+/// a `thread_id` lands in the same [`StrandNotes`], carrying that thread's
+/// title; a note with no thread gets a strand of its own rather than being
+/// merged with any other threadless note. Strands come back in the order
+/// their first note was written, and each strand's own notes stay in
+/// chronological order — this is what lets the prompt summarize every
+/// strand from only its own content instead of one flat blob.
+pub async fn fetch_strand_notes(
+    pool: &PgPool,
+    tag_id: TagId,
+    user_id: UserId,
+) -> Result<Vec<StrandNotes>, sqlx::Error> {
+    let rows: Vec<(Option<Uuid>, Option<String>, String)> = sqlx::query_as(
+        "SELECT notes.thread_id, threads.title, notes.body \
+         FROM notes LEFT JOIN threads ON threads.id = notes.thread_id \
+         WHERE notes.tag_id = $1 AND notes.user_id = $2 \
+         ORDER BY notes.occurred_at ASC, notes.id ASC",
+    )
+    .bind(tag_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(group_by_strand(rows))
+}
+
+/// Fold flat `(thread_id, thread_title, body)` rows into one [`StrandNotes`]
+/// per thread, preserving first-seen order. A `None` thread id never joins
+/// another row — every threadless note is its own strand — which is the
+/// part of the fix that stops imports from different strands being grouped
+/// together just because they share no thread.
+fn group_by_strand(rows: Vec<(Option<Uuid>, Option<String>, String)>) -> Vec<StrandNotes> {
+    let mut strands: Vec<StrandNotes> = Vec::new();
+    let mut thread_index: HashMap<Uuid, usize> = HashMap::new();
+
+    for (thread_id, title, body) in rows {
+        match thread_id {
+            Some(id) => {
+                if let Some(&index) = thread_index.get(&id) {
+                    strands[index].bodies.push(body);
+                } else {
+                    thread_index.insert(id, strands.len());
+                    strands.push(StrandNotes {
+                        title,
+                        bodies: vec![body],
+                    });
+                }
+            }
+            None => strands.push(StrandNotes {
+                title: None,
+                bodies: vec![body],
+            }),
+        }
+    }
+
+    strands
 }
 
 /// The highest-numbered version for a tag, if any exists yet.

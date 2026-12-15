@@ -74,7 +74,11 @@ pub async fn generate_summary(
         return Ok(Json(existing.into()));
     }
 
-    let prompt = build_prompt(&request.guide, &notes);
+    // Prompt building reads the same notes grouped by strand (STRD-79), so
+    // each strand is summarized from only its own content; the source hash
+    // above still hashes the flat note bodies, which is all it needs to do.
+    let strands = store::fetch_strand_notes(&state.pool, tag_id, user.id).await?;
+    let prompt = build_prompt(&request.guide, &strands);
     let body = state.summarizer.summarize(&prompt).await?;
 
     let version = store::insert_version(
