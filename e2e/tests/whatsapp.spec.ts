@@ -76,7 +76,7 @@ const AWAITING_SCAN_PHONE = {
   ...LINKED,
   state: {
     state: "awaiting_scan",
-    qr: null,
+    qr: "2@pairing-payload",
     pair_code: "ABCD-1234",
     expires_in_seconds: 120,
   },
@@ -200,7 +200,7 @@ test.describe("whatsapp connector row", () => {
     await expect(whatsapp.locator(".whatsapp-action").first()).toBeVisible();
   });
 
-  test("pairs by phone number without disturbing the QR option", async ({
+  test("pairs by phone number, shows only the code and hides the QR", async ({
     page,
   }, testInfo) => {
     await page.route("**/api/v1/**", async (route) => {
@@ -273,12 +273,20 @@ test.describe("whatsapp connector row", () => {
       "data-status",
       "needs-sign-in",
     );
+    await expect(whatsapp.locator(".status-chip")).toHaveText("Enter the code");
     await expect(whatsapp.locator(".whatsapp-pair-code")).toContainText(
-      "ABCD-1234",
+      "Pairing code: ABCD-1234",
     );
-    // The toggle itself is still on screen: a phone pairing in progress never
-    // hides the path back to the QR, since either one can still win.
+    await expect(whatsapp.locator(".whatsapp-qr")).toHaveCount(0);
+    await awaitSplashGone(page);
+    await page.screenshot({
+      path: `captures/${testInfo.project.name}-settings-whatsapp-phone-code.png`,
+      fullPage: true,
+    });
+    // The toggle still offers the way back to QR and brings the image back.
     await expect(toggle).toBeVisible();
+    await toggle.click();
+    await expect(whatsapp.locator(".whatsapp-qr")).toBeVisible();
   });
 
   test("the back link shows its full label on a narrow screen", async ({

@@ -225,7 +225,7 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
     let mut error = use_signal(|| summary.error.clone());
     let mut notice = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
-    // Phone-pairing toggle state, additive beside the QR (never replaces it).
+    // Phone-pairing toggle; while on, the pairing code replaces the QR view.
     let mut use_phone = use_signal(|| false);
     let mut phone_number = use_signal(String::new);
     let mut phone_busy = use_signal(|| false);
@@ -261,8 +261,16 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
         .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "never".to_owned());
 
+    let phone_code = use_phone()
+        && matches!(
+            &state,
+            Some(WhatsAppLinkState::AwaitingScan { pair_code: Some(_), .. })
+        );
     let (chip_key, chip_text) = match (&state, error().is_some()) {
         (Some(WhatsAppLinkState::Linked), _) => ("connected", "Connected"),
+        (Some(WhatsAppLinkState::AwaitingScan { .. }), _) if phone_code => {
+            ("needs-sign-in", "Enter the code")
+        }
         (Some(WhatsAppLinkState::AwaitingScan { .. }), _) => ("needs-sign-in", "Scan the code"),
         (Some(WhatsAppLinkState::Failed { .. }), _) => ("error", "Bridge down"),
         (Some(WhatsAppLinkState::Unlinked), true) => ("error", "Link failed"),
@@ -357,21 +365,32 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
             match &state {
                 Some(WhatsAppLinkState::AwaitingScan { qr, pair_code, expires_in_seconds }) => rsx! {
                     div { class: "whatsapp-pair",
-                        if let Some(payload) = qr {
-                            img {
-                                class: "whatsapp-qr",
-                                src: api::whatsapp_qr_url(payload),
-                                alt: "WhatsApp pairing QR code",
-                                width: "220",
-                                height: "220",
-                            }
-                            p { class: "whatsapp-hint",
-                                "On the phone: WhatsApp → Settings → Linked devices → Link a device, then point the camera at this code."
+                        if !use_phone() {
+                            if let Some(payload) = qr {
+                                img {
+                                    class: "whatsapp-qr",
+                                    src: api::whatsapp_qr_url(payload),
+                                    alt: "WhatsApp pairing QR code",
+                                    width: "220",
+                                    height: "220",
+                                }
+                                p { class: "whatsapp-hint",
+                                    "On the phone: WhatsApp → Settings → Linked devices → Link a device, then point the camera at this code."
+                                }
                             }
                         }
                         if let Some(code) = pair_code {
-                            p { class: "whatsapp-pair-code",
-                                "Or type this on the phone: " strong { "{code}" }
+                            if use_phone() {
+                                p { class: "whatsapp-hint",
+                                    "On the phone: WhatsApp → Settings → Linked devices → Link a device → Link with phone number, then enter this code."
+                                }
+                                p { class: "whatsapp-pair-code",
+                                    "Pairing code: " strong { "{code}" }
+                                }
+                            } else {
+                                p { class: "whatsapp-pair-code",
+                                    "Or type this on the phone: " strong { "{code}" }
+                                }
                             }
                         }
                         p { class: "whatsapp-hint whatsapp-muted",
