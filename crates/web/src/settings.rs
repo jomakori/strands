@@ -264,7 +264,10 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
     let phone_code = use_phone()
         && matches!(
             &state,
-            Some(WhatsAppLinkState::AwaitingScan { pair_code: Some(_), .. })
+            Some(WhatsAppLinkState::AwaitingScan {
+                pair_code: Some(_),
+                ..
+            })
         );
     let (chip_key, chip_text) = match (&state, error().is_some()) {
         (Some(WhatsAppLinkState::Linked), _) => ("connected", "Connected"),
