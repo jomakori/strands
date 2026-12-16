@@ -5,8 +5,7 @@
 //!
 //! WhatsApp (T28) is the one row with a live lifecycle: its panel polls the link
 //! status while it is mounted, so pairing moves the chip to Connected without a
-//! page reload, and the QR it renders is the one the phone scans. The disclosure
-//! that the bridge is unofficial is part of the row, not a footnote elsewhere.
+//! page reload, and the QR it renders is the one the phone scans.
 //!
 //! Reached at `/settings`. Loads through [`crate::api::list_connectors`] with
 //! `use_resource` (the same fetch-on-mount shape `use_resource`'s own docs show),
@@ -15,8 +14,7 @@
 
 use dioxus::prelude::*;
 use strands_api_types::{
-    ConnectorStatus, ConnectorSummary, WHATSAPP_DISCLOSURE, WhatsAppImportReport,
-    WhatsAppLinkState, WhatsAppStatus,
+    ConnectorStatus, ConnectorSummary, WhatsAppImportReport, WhatsAppLinkState, WhatsAppStatus,
 };
 
 use crate::api;
@@ -49,17 +47,24 @@ fn imported_line(report: &WhatsAppImportReport) -> String {
     line
 }
 
-/// The gate key and the meta line for a WhatsApp row with no chats (A3).
-///
-/// Only a live link can be waiting for a sync; without one, mid-pairing, or
-/// after the bridge died, the connection is the reason and the line says so.
-fn empty_chats_copy(state: &WhatsAppLinkState) -> (&'static str, &'static str) {
-    match state {
-        WhatsAppLinkState::Linked => ("linked-empty", state::WHATSAPP_ZERO_CHAT_META),
-        WhatsAppLinkState::Unlinked => ("unlinked", state::WHATSAPP_UNLINKED_META),
-        WhatsAppLinkState::AwaitingScan { .. } => ("awaiting-scan", state::WHATSAPP_PAIRING_META),
-        WhatsAppLinkState::Failed { .. } => ("failed", state::WHATSAPP_FAILED_META),
+/// Quote a string as a JS double-quoted literal, for use inside
+/// `dioxus::document::eval` scripts. The pairing code is server-generated
+/// (letters, digits, a hyphen) but this still escapes backslashes, quotes and
+/// newlines so a copy never produces broken JS.
+fn quote_js_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
     }
+    out.push('"');
+    out
 }
 
 /// The whole settings screen: a back link, then the connector list.
@@ -212,7 +217,7 @@ fn PhotosRow(summary: ConnectorSummary) -> Element {
     }
 }
 
-/// The WhatsApp row (T28): disclosure, live link state, the QR/pair code while a
+/// The WhatsApp row (T28): live link state, the QR/pair code while a
 /// pairing is open, and the four actions the bridge supports.
 ///
 /// The panel polls [`api::whatsapp_status`] for as long as it is mounted, so the
@@ -248,18 +253,6 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
 
     let snapshot = link();
     let state = snapshot.as_ref().map(|status| status.state.clone());
-    let disclosure = snapshot
-        .as_ref()
-        .map(|status| status.disclosure.clone())
-        .unwrap_or_else(|| WHATSAPP_DISCLOSURE.to_owned());
-
-    // Formatting the timestamp here keeps the attribute-free rsx string a plain
-    // interpolation: the formatter does not take a closure with a format string.
-    let last_sync = snapshot
-        .as_ref()
-        .and_then(|status| status.last_sync_at)
-        .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "never".to_owned());
 
     let phone_code = use_phone()
         && matches!(
@@ -287,14 +280,6 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
         },
     };
 
-    // A3: the chat-less row does not count zeroes, it names the reason, and the
-    // reason follows the link rather than the chat list. Computed here because
-    // the row's rsx only takes identifiers.
-    let (empty_gate, empty_line) = state
-        .as_ref()
-        .map(empty_chats_copy)
-        .unwrap_or(("linked-empty", state::WHATSAPP_ZERO_CHAT_META));
-
     rsx! {
         article { class: "connector-row connector-whatsapp", "data-connector-id": "whatsapp",
             role: "listitem",
@@ -302,10 +287,6 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
                 span { class: "connector-label", "{summary.label}" }
                 span { class: "status-chip", "data-status": "{chip_key}", "{chip_text}" }
             }
-
-            // Always on the row, before any button: this is the risk the user is
-            // taking, and it does not disappear once the phone is linked.
-            p { class: "whatsapp-disclosure", "data-unofficial": "true", "{disclosure}" }
 
             // The phone-number alternative to scanning a QR (T28 follow-up): a
             // toggle beside the QR row, not instead of it, so the first of the
@@ -370,34 +351,78 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
                     div { class: "whatsapp-pair",
                         if !use_phone() {
                             if let Some(payload) = qr {
-                                img {
-                                    class: "whatsapp-qr",
-                                    src: api::whatsapp_qr_url(payload),
-                                    alt: "WhatsApp pairing QR code",
-                                    width: "220",
-                                    height: "220",
+                                div { class: "whatsapp-qr-wrap",
+                                    img {
+                                        class: "whatsapp-qr",
+                                        src: api::whatsapp_qr_url(payload),
+                                        alt: "WhatsApp pairing QR code",
+                                        width: "220",
+                                        height: "220",
+                                    }
                                 }
-                                p { class: "whatsapp-hint",
+                            }
+                        }
+                        if use_phone() {
+                            if let Some(code) = pair_code {
+                                div { class: "whatsapp-pair-code-row",
+                                    div {
+                                        class: "whatsapp-pair-code",
+                                        role: "group",
+                                        "aria-label": "Pairing code {code}",
+                                        "data-testid": "wa-pair-code",
+                                        for (group_index, group) in code.split('-').enumerate() {
+                                            if group_index > 0 {
+                                                span { class: "pair-code-dash", "-" }
+                                            }
+                                            for ch in group.chars() {
+                                                span { class: "pair-code-seg", "{ch}" }
+                                            }
+                                        }
+                                    }
+                                    button {
+                                        class: "whatsapp-copy-code",
+                                        r#type: "button",
+                                        "data-testid": "wa-pair-copy",
+                                        "aria-label": "Copy pairing code",
+                                        title: "Copy pairing code",
+                                        onclick: {
+                                            let code = code.clone();
+                                            move |_| {
+                                                let script = format!(
+                                                    "navigator.clipboard?.writeText({})",
+                                                    quote_js_string(&code)
+                                                );
+                                                let _ = dioxus::document::eval(&script);
+                                            }
+                                        },
+                                        svg {
+                                            width: "18",
+                                            height: "18",
+                                            view_box: "0 0 24 24",
+                                            fill: "none",
+                                            stroke: "currentColor",
+                                            stroke_width: "1.7",
+                                            stroke_linecap: "round",
+                                            stroke_linejoin: "round",
+                                            "aria-hidden": "true",
+                                            rect { x: "8", y: "8", width: "12", height: "12", rx: "2" }
+                                            path { d: "M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "whatsapp-pair-notice", role: "note",
+                            p { class: "instructions",
+                                if use_phone() {
+                                    "On the phone: WhatsApp → Settings → Linked devices → Link a device → Link with phone number, then enter this code."
+                                } else {
                                     "On the phone: WhatsApp → Settings → Linked devices → Link a device, then point the camera at this code."
                                 }
                             }
-                        }
-                        if let Some(code) = pair_code {
-                            if use_phone() {
-                                p { class: "whatsapp-hint",
-                                    "On the phone: WhatsApp → Settings → Linked devices → Link a device → Link with phone number, then enter this code."
-                                }
-                                p { class: "whatsapp-pair-code",
-                                    "Pairing code: " strong { "{code}" }
-                                }
-                            } else {
-                                p { class: "whatsapp-pair-code",
-                                    "Or type this on the phone: " strong { "{code}" }
-                                }
+                            p { class: "expiry",
+                                "The code expires in about {*expires_in_seconds / 60} minutes; this row refreshes it on its own."
                             }
-                        }
-                        p { class: "whatsapp-hint whatsapp-muted",
-                            "The code expires in about {*expires_in_seconds / 60} minutes; this row refreshes it on its own."
                         }
                     }
                 },
@@ -405,22 +430,6 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
                 | Some(WhatsAppLinkState::Unlinked)
                 | Some(WhatsAppLinkState::Failed { .. })
                 | None => rsx! {},
-            }
-
-            if let Some(status) = snapshot.as_ref() {
-                if status.chats.is_empty() {
-                    // A3: the count is not "0 chats" but the reason there are
-                    // none — the same words the import picker uses, and only the
-                    // link itself can be waiting for a sync.
-                    p { class: "whatsapp-meta whatsapp-muted", "data-whatsapp-chats": "0",
-                        "data-whatsapp-gate": empty_gate,
-                        "{empty_line} · {status.allowlist.len()} allowed · last sync: {last_sync}"
-                    }
-                } else {
-                    p { class: "whatsapp-meta whatsapp-muted",
-                        "{status.chats.len()} chats on the phone · {status.allowlist.len()} allowed · last sync: {last_sync}"
-                    }
-                }
             }
 
             if let Some(message) = error() {
