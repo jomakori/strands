@@ -66,6 +66,11 @@ pub fn retry(grid: Signal<Vec<Tag>>, load: HomeLoad) {
     read(grid, load);
 }
 
+/// Re-read the grid after a connector import so Home shows the new rows without a reload.
+pub fn refresh(grid: Signal<Vec<Tag>>, load: HomeLoad) {
+    read(grid, load);
+}
+
 /// One read of the server's rows into the grid.
 fn read(mut grid: Signal<Vec<Tag>>, mut load: HomeLoad) {
     let mut phase = load.phase;

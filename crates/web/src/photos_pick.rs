@@ -23,6 +23,7 @@ use strands_api_types::{ConnectorStatus, PhotoPickResult, PhotoPickState, PhotoS
 use uuid::Uuid;
 
 use crate::api;
+use crate::home;
 use crate::routes::Route;
 
 /// How often an open pick is polled. Faster than the WhatsApp row's two
@@ -58,6 +59,9 @@ pub fn PhotoPicker(status: Option<ConnectorStatus>) -> Element {
     let mut picked = use_signal(|| None::<PhotoPickResult>);
     let mut failure = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
+    // Copy handles for the poll future, which refreshes the grid on `Imported`.
+    let grid = use_context::<home::Grid>();
+    let load = use_context::<home::HomeLoad>();
 
     // One timer for the panel's life, the same shape the WhatsApp row uses: it
     // reads the open session each tick, so starting a pick needs no new future
@@ -68,7 +72,13 @@ pub fn PhotoPicker(status: Option<ConnectorStatus>) -> Element {
                 match api::photos_pick(&open.session_id).await {
                     Ok(result) => match result.state {
                         PhotoPickState::Pending => {}
-                        PhotoPickState::Imported | PhotoPickState::Empty => {
+                        PhotoPickState::Imported => {
+                            session.set(None);
+                            failure.set(None);
+                            picked.set(Some(result));
+                            home::refresh(grid.0, load);
+                        }
+                        PhotoPickState::Empty => {
                             session.set(None);
                             failure.set(None);
                             picked.set(Some(result));

@@ -106,6 +106,22 @@ const IMPORTED = {
   items: ITEMS,
 };
 
+const CATEGORY = {
+  id: "3f1c1d6a-0000-4000-8000-000000000201",
+  name: "Travel",
+  color: "#2F6F4F",
+  position: 0,
+};
+
+/** The source tag a Photos import adds under the user's first category. */
+const PHOTOS_TAG = {
+  id: "3f1c1d6a-0000-4000-8000-000000000103",
+  name: "google-photos",
+  category_id: CATEGORY.id,
+  thread_count: 1,
+  created_at: "2026-11-28T04:00:02Z",
+};
+
 /** The same two photos picked again: nothing written, both skipped, both listed. */
 const REPEAT = {
   state: "imported",
@@ -128,6 +144,11 @@ type Stubs = {
   session?: () => unknown;
   /** What the next poll of an open session answers. Defaults to `PENDING`. */
   poll?: () => unknown;
+  categories?: unknown[];
+  /** What a `GET /api/v1/tags` answers. Defaults to `[]`. */
+  tags?: () => unknown;
+  /** What a `GET /api/v1/tags/{id}/threads` answers. Defaults to `[]`. */
+  threads?: (tagId: string) => unknown;
 };
 
 function fulfill(route: Route, status: number, body: unknown) {
@@ -147,6 +168,7 @@ function fulfill(route: Route, status: number, body: unknown) {
  */
 async function stubApi(page: Page, stubs: Stubs = {}) {
   const hits = { preview: [] as string[], import: [] as string[] };
+  const events: string[] = [];
   let sessions = 0;
   let polls = 0;
 
@@ -166,7 +188,22 @@ async function stubApi(page: Page, stubs: Stubs = {}) {
     }
     if (path.includes("/connectors/photos/sessions/") && method === "GET") {
       polls += 1;
-      return fulfill(route, 200, stubs.poll ? stubs.poll() : PENDING);
+      const answer = stubs.poll ? stubs.poll() : PENDING;
+      if ((answer as { state?: string }).state === "imported") {
+        events.push("poll:imported");
+      }
+      return fulfill(route, 200, answer);
+    }
+    if (path.endsWith("/categories") && method === "GET") {
+      return fulfill(route, 200, stubs.categories ?? []);
+    }
+    const threadMatch = path.match(/\/api\/v1\/tags\/([^/]+)\/threads$/);
+    if (threadMatch && method === "GET") {
+      return fulfill(route, 200, stubs.threads ? stubs.threads(threadMatch[1]) : []);
+    }
+    if (path.endsWith("/tags") && method === "GET") {
+      events.push("tags:get");
+      return fulfill(route, 200, stubs.tags ? stubs.tags() : []);
     }
     if (path.endsWith("/preview")) {
       hits.preview.push(path);
@@ -181,6 +218,7 @@ async function stubApi(page: Page, stubs: Stubs = {}) {
 
   return {
     hits,
+    events,
     sessions: () => sessions,
     polls: () => polls,
   };
@@ -427,6 +465,66 @@ test.describe("photos picker on desktop", () => {
 
     await page.goto("/connectors/photos/import");
     await expect(page.locator('[data-testid="collections-pick"]')).toBeVisible();
+    assertNoDeadEnds(stub);
+  });
+
+  test("home shows the imported tag after a pick without a page reload", async ({ page }) => {
+    desktopOnly();
+    let polled = 0;
+    const stub = await stubApi(page, {
+      connectors: [PHOTOS],
+      categories: [CATEGORY],
+      tags: () => (polled === 0 ? [TRAVEL, FOOD] : [TRAVEL, FOOD, PHOTOS_TAG]),
+      threads: () => [],
+      poll: () => (polled++ === 0 ? PENDING : IMPORTED),
+    });
+
+    await page.addInitScript(() => {
+      const key = "strands:e2e-page-loads";
+      const loads = Number(window.sessionStorage.getItem(key) ?? "0") + 1;
+      window.sessionStorage.setItem(key, String(loads));
+    });
+
+    await page.goto("/");
+    const cards = page.locator("#grid [data-tag-id]");
+    await expect(cards).toHaveCount(2);
+    await expect(page.locator("#feed-count")).toContainText("2 tags · 3 threads");
+    await page.evaluate(() => {
+      (window as unknown as { __strandsSpaMarker?: string }).__strandsSpaMarker = "kept";
+    });
+
+    await page.keyboard.press(",");
+    await expect(page).toHaveURL(/\/settings$/);
+    const row = page.locator('[data-connector-id="photos"]');
+    await row.locator('[data-testid="photos-start-pick"]').click();
+    await expect(row.locator('[data-testid="photos-receipt"]')).toHaveAttribute(
+      "data-pick-state",
+      "imported",
+      { timeout: 15_000 },
+    );
+
+    await page.locator(".screen-head a.icon-btn[aria-label='Close']").click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.locator("#grid [data-tag-id]")).toHaveCount(3);
+    await expect(
+      page.locator(`#grid [data-tag-id="${PHOTOS_TAG.id}"]`),
+    ).toContainText("google-photos");
+    await expect(page.locator("#feed-count")).toContainText("3 tags · 4 threads");
+
+    const importedAt = stub.events.indexOf("poll:imported");
+    expect(importedAt, "the pick must report imported").toBeGreaterThanOrEqual(0);
+    expect(
+      stub.events.slice(importedAt + 1),
+      "the grid must refetch tags after the imported poll",
+    ).toContain("tags:get");
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __strandsSpaMarker?: string }).__strandsSpaMarker,
+      ),
+    ).toBe("kept");
+    expect(
+      await page.evaluate(() => window.sessionStorage.getItem("strands:e2e-page-loads")),
+    ).toBe("1");
     assertNoDeadEnds(stub);
   });
 });
