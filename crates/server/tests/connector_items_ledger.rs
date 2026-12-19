@@ -20,6 +20,7 @@ mod common;
 use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use strands_server::connectors::ledger;
+use strands_server::tagging::UnconfiguredTagger;
 use strands_server::whatsapp::bridge::{BufferedMessage, Jid};
 use strands_server::whatsapp::store::{StoredChat, write_messages};
 use uuid::Uuid;
@@ -113,12 +114,12 @@ async fn reimporting_the_same_message_twice_writes_one_strand_and_skips_the_seco
     )];
     let dedupe_key = format!("whatsapp:{JID}:msg-dedupe-1");
 
-    let first = write_messages(&pool, user_id, category_id, &batch)
+    let first = write_messages(&pool, &UnconfiguredTagger, user_id, category_id, &batch)
         .await
         .expect("first import");
     assert_eq!(first.notes_created, 1, "the first run writes the strand");
 
-    let second = write_messages(&pool, user_id, category_id, &batch)
+    let second = write_messages(&pool, &UnconfiguredTagger, user_id, category_id, &batch)
         .await
         .expect("second import");
     assert_eq!(
@@ -177,7 +178,7 @@ async fn a_new_message_key_adds_exactly_one_strand_and_one_ledger_row() {
     )];
     let dedupe_key = format!("whatsapp:{JID}:msg-new-1");
 
-    let outcome = write_messages(&pool, user_id, category_id, &batch)
+    let outcome = write_messages(&pool, &UnconfiguredTagger, user_id, category_id, &batch)
         .await
         .expect("import a new key");
     assert_eq!(outcome.notes_created, 1);
