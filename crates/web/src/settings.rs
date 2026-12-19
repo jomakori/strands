@@ -442,6 +442,12 @@ fn WhatsAppRow(summary: ConnectorSummary) -> Element {
             div { class: "whatsapp-actions",
                 match state {
                     Some(WhatsAppLinkState::Linked) => rsx! {
+                        Link {
+                            class: "whatsapp-action",
+                            "data-testid": "wa-choose-chats",
+                            to: Route::ImportWizard { id: summary.id.clone() },
+                            "Choose chats"
+                        }
                         button {
                             class: "whatsapp-action",
                             r#type: "button",

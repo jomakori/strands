@@ -2601,6 +2601,9 @@ button {
 }
 
 .whatsapp-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-height: 36px;
   padding: 0 14px;
   border: 1px solid var(--border-strong);
@@ -2609,6 +2612,7 @@ button {
   color: var(--fg);
   font-size: 13px;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
   touch-action: manipulation;
   transition: background 160ms var(--ease), border-color 160ms var(--ease);
