@@ -145,6 +145,14 @@ test.describe("whatsapp connector row", () => {
       path: `captures/${testInfo.project.name}-settings-whatsapp.png`,
       fullPage: true,
     });
+
+    const choose = whatsapp.locator('[data-testid="wa-choose-chats"]');
+    await expect(choose).toBeVisible();
+    await expect(choose).toHaveAttribute("href", "/connectors/whatsapp/import");
+    await choose.click();
+    await expect(page).toHaveURL(/\/connectors\/whatsapp\/import$/);
+    await expect(page.locator('[data-testid="whatsapp-import-pick"]')).toBeVisible();
+    await expect(page.locator('[data-testid="whatsapp-chat-picker"]')).toBeVisible();
   });
 
   test("a dead bridge shows the reason and offers a retry", async ({ page }) => {
