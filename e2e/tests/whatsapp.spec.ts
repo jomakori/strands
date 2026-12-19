@@ -151,7 +151,8 @@ test.describe("whatsapp connector row", () => {
     await expect(choose).toHaveAttribute("href", "/connectors/whatsapp/import");
     await choose.click();
     await expect(page).toHaveURL(/\/connectors\/whatsapp\/import$/);
-    await expect(page.locator('[data-testid="whatsapp-picker"]')).toBeVisible();
+    await expect(page.locator('[data-testid="whatsapp-import-pick"]')).toBeVisible();
+    await expect(page.locator('[data-testid="whatsapp-chat-picker"]')).toBeVisible();
   });
 
   test("a dead bridge shows the reason and offers a retry", async ({ page }) => {
