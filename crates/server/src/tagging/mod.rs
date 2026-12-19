@@ -8,8 +8,8 @@
 mod litellm;
 mod prompt;
 
-pub use litellm::LiteLlmTagger;
-pub use prompt::{build_tag_prompt, parse_tag_names};
+pub use litellm::{LiteLlmTagger, VISION_MODEL_ALIAS};
+pub use prompt::{build_tag_prompt, build_vision_prompt, parse_tag_names, parse_vision_tag};
 
 use crate::llm::{BoxFuture, LlmError};
 
@@ -29,6 +29,14 @@ pub struct TagItem {
     pub body: String,
 }
 
+/// The content of a captionless image offered for vision tagging: the preview
+/// bytes already fetched for the note, with their media type.
+#[derive(Debug, Clone, Copy)]
+pub struct ImageInput<'a> {
+    pub content_type: &'a str,
+    pub bytes: &'a [u8],
+}
+
 /// Assigns tag names to a batch of items, given the user's existing names.
 pub trait Tagger: Send + Sync {
     /// The LiteLLM alias this tagger calls (spec: `qwen3.6-35b-local`).
@@ -40,6 +48,17 @@ pub trait Tagger: Send + Sync {
         existing: &'a [String],
         items: &'a [TagItem],
     ) -> BoxFuture<'a, Result<Vec<String>, LlmError>>;
+
+    /// One content tag for a captionless image. The default fails loudly so a
+    /// text-only tagger (or [`UnconfiguredTagger`]) never silently mislabels a
+    /// photo; callers fall back to Inbox on error.
+    fn assign_image<'a>(
+        &'a self,
+        _existing: &'a [String],
+        _image: ImageInput<'a>,
+    ) -> BoxFuture<'a, Result<String, LlmError>> {
+        Box::pin(async { Err(LlmError::Request("image tagging is not configured".into())) })
+    }
 }
 
 /// Assign tags for every item, one model call per [`BATCH_SIZE`] chunk.

@@ -20,6 +20,7 @@
 //! for the skip rules, and `STRANDS_TEST_REQUIRE_DB=1` to make a missing database
 //! a failure rather than a skip.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -39,7 +40,9 @@ use strands_server::app::{AppState, router};
 use strands_server::auth::identity::{BoxFuture, ConsentRequest};
 use strands_server::auth::{AuthError, Identity, IdentityProvider};
 use strands_server::config::AuthConfig;
+use strands_server::llm::{BoxFuture as LlmFuture, LlmError};
 use strands_server::secrets::{CURRENT_KEY_VERSION, SecretKey};
+use strands_server::tagging::{ImageInput, TagItem, Tagger};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -211,6 +214,127 @@ impl IdentityProvider for UnusedIdentity {
     }
 }
 
+/// Deterministic stand-in for the model: text tags come from a fixed answer (or
+/// numbered names), image tags from vision. Both paths are recorded so a test
+/// can prove what the tagger was shown and when it was not called at all.
+struct FakeTagger {
+    text_calls: Mutex<Vec<Vec<String>>>,
+    image_calls: Mutex<Vec<(String, Vec<u8>)>>,
+    fail: bool,
+    numbered: bool,
+    text_name: String,
+    image_name: String,
+    next_topic: AtomicUsize,
+}
+
+impl FakeTagger {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            text_calls: Mutex::new(Vec::new()),
+            image_calls: Mutex::new(Vec::new()),
+            fail: false,
+            numbered: false,
+            text_name: "Travel".to_owned(),
+            image_name: "Outdoors".to_owned(),
+            next_topic: AtomicUsize::new(0),
+        })
+    }
+
+    fn failing() -> Arc<Self> {
+        Arc::new(Self {
+            fail: true,
+            ..Self::inner("Travel", "Outdoors", false)
+        })
+    }
+
+    fn numbered() -> Arc<Self> {
+        Arc::new(Self::inner("Travel", "Outdoors", true))
+    }
+
+    fn named(text: &str, image: &str) -> Arc<Self> {
+        Arc::new(Self::inner(text, image, false))
+    }
+
+    fn inner(text: &str, image: &str, numbered: bool) -> Self {
+        Self {
+            text_calls: Mutex::new(Vec::new()),
+            image_calls: Mutex::new(Vec::new()),
+            fail: false,
+            numbered,
+            text_name: text.to_owned(),
+            image_name: image.to_owned(),
+            next_topic: AtomicUsize::new(0),
+        }
+    }
+
+    fn text_calls(&self) -> Vec<Vec<String>> {
+        self.text_calls.lock().expect("text calls").clone()
+    }
+
+    fn image_calls(&self) -> Vec<(String, Vec<u8>)> {
+        self.image_calls.lock().expect("image calls").clone()
+    }
+}
+
+impl Tagger for FakeTagger {
+    fn model_alias(&self) -> &str {
+        "test/fake-tagger"
+    }
+
+    fn assign<'a>(
+        &'a self,
+        _existing: &'a [String],
+        items: &'a [TagItem],
+    ) -> LlmFuture<'a, Result<Vec<String>, LlmError>> {
+        Box::pin(async move {
+            self.text_calls
+                .lock()
+                .expect("text calls")
+                .push(items.iter().map(|item| item.body.clone()).collect());
+            if self.fail {
+                return Err(LlmError::Request("fake tagger unavailable".into()));
+            }
+            Ok(items
+                .iter()
+                .map(|_| {
+                    if self.numbered {
+                        format!(
+                            "Topic {}",
+                            self.next_topic.fetch_add(1, Ordering::SeqCst) + 1
+                        )
+                    } else {
+                        self.text_name.clone()
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn assign_image<'a>(
+        &'a self,
+        _existing: &'a [String],
+        image: ImageInput<'a>,
+    ) -> LlmFuture<'a, Result<String, LlmError>> {
+        Box::pin(async move {
+            self.image_calls
+                .lock()
+                .expect("image calls")
+                .push((image.content_type.to_owned(), image.bytes.to_vec()));
+            if self.fail {
+                return Err(LlmError::Request("fake vision unavailable".into()));
+            }
+            if self.numbered {
+                Ok(format!(
+                    "Topic {}",
+                    self.next_topic.fetch_add(1, Ordering::SeqCst) + 1
+                ))
+            } else {
+                Ok(self.image_name.clone())
+            }
+        })
+    }
+}
+
 struct TestUser {
     id: UserId,
     cookie: String,
@@ -221,10 +345,15 @@ struct Harness {
     app: Router,
     picker: Arc<FakePicker>,
     key: Arc<SecretKey>,
+    tagger: Arc<FakeTagger>,
 }
 
 impl Harness {
     async fn connect(picks: Vec<Pick>) -> Option<Self> {
+        Self::connect_with(picks, FakeTagger::new()).await
+    }
+
+    async fn connect_with(picks: Vec<Pick>, tagger: Arc<FakeTagger>) -> Option<Self> {
         let pool = common::connect("photos_picker").await?;
         let picker = FakePicker::new(picks);
         // A fixed key: the test's concern is that bytes come back out of
@@ -232,19 +361,25 @@ impl Harness {
         let key = Arc::new(
             SecretKey::from_base64(&STANDARD.encode([9u8; 32])).expect("a 32-byte test key"),
         );
-        let app = build(&pool, picker.clone(), key.clone());
+        let app = build(&pool, picker.clone(), key.clone(), tagger.clone());
         Some(Self {
             pool,
             app,
             picker,
             key,
+            tagger,
         })
     }
 
     /// Point the harness at a fresh router built from the same pool: the state a
     /// restarted process would have, with nothing kept in memory.
     fn restart(&self) -> Router {
-        build(&self.pool, self.picker.clone(), self.key.clone())
+        build(
+            &self.pool,
+            self.picker.clone(),
+            self.key.clone(),
+            self.tagger.clone(),
+        )
     }
 
     async fn user(&self, label: &str) -> TestUser {
@@ -387,7 +522,12 @@ impl Harness {
     }
 }
 
-fn build(pool: &PgPool, picker: Arc<FakePicker>, key: Arc<SecretKey>) -> Router {
+fn build(
+    pool: &PgPool,
+    picker: Arc<FakePicker>,
+    key: Arc<SecretKey>,
+    tagger: Arc<FakeTagger>,
+) -> Router {
     let state = AppState::new(
         pool.clone(),
         AuthConfig {
@@ -403,6 +543,7 @@ fn build(pool: &PgPool, picker: Arc<FakePicker>, key: Arc<SecretKey>) -> Router 
             strands_server::llm::LiteLlmClient::new("http://unused.invalid", "unused"),
         )),
     )
+    .with_tagger(tagger)
     .with_photos(picker)
     .with_secrets(key);
     router(state)
@@ -501,17 +642,32 @@ async fn three_picked_items_become_three_notes_with_durable_thumbnails() {
         );
     }
 
-    // Every picked photo lands under the case-exact google-photos source tag;
-    // the caption stays in the note body and never becomes a tag.
-    let tag: (String, i64) = sqlx::query_as(
-        "SELECT t.name, count(*) FROM notes n JOIN tags t ON t.id = n.tag_id \
-          WHERE n.user_id = $1 AND t.name = 'google-photos' GROUP BY t.name",
+    // Captioned photos are filed under the tag read from their caption; the
+    // captionless one is filed under the tag vision returned for its preview.
+    let by_name: Vec<(String, String)> = sqlx::query_as(
+        "SELECT g.name, n.dedupe_key FROM notes n JOIN tags g ON g.id = n.tag_id \
+          WHERE n.user_id = $1 ORDER BY n.dedupe_key, g.name",
+    )
+    .bind(user.id)
+    .fetch_all(&harness.pool)
+    .await
+    .expect("read tags of picked photos");
+    assert_eq!(
+        by_name,
+        vec![
+            ("Travel".to_owned(), "photo:item:item-a".to_owned()),
+            ("Outdoors".to_owned(), "photo:item:item-b".to_owned()),
+            ("Travel".to_owned(), "photo:item:item-c".to_owned()),
+        ]
+    );
+    let source_tag_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tags WHERE user_id = $1 AND name = 'google-photos'",
     )
     .bind(user.id)
     .fetch_one(&harness.pool)
     .await
-    .expect("every photo is filed under google-photos");
-    assert_eq!(tag.1, 3, "all three photos share the source tag");
+    .expect("count source-named tags");
+    assert_eq!(source_tag_rows, 0, "source is provenance, not a category");
     let caption_tags: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM tags WHERE user_id = $1 AND name = 'Sunrise over the bay'",
     )
@@ -520,6 +676,22 @@ async fn three_picked_items_become_three_notes_with_durable_thumbnails() {
     .await
     .expect("count caption tags");
     assert_eq!(caption_tags, 0, "a caption is not a grouping tag");
+
+    // The text tagger saw the caption text only; the vision path saw the
+    // captionless photo's preview bytes with their real MIME type.
+    assert_eq!(
+        harness.tagger.text_calls(),
+        vec![
+            vec!["Sunrise over the bay".to_owned()],
+            vec!["Sunrise over the bay".to_owned()]
+        ],
+        "text tagging gets captions, never note bodies or provenance"
+    );
+    assert_eq!(
+        harness.tagger.image_calls(),
+        vec![("image/jpeg".to_owned(), b"jpeg-bytes-item-b".to_vec())],
+        "vision gets the stored preview bytes"
+    );
 
     assert_eq!(
         harness
@@ -694,6 +866,20 @@ async fn a_second_pick_of_the_same_photos_lists_them_as_already_here() {
         listed, written,
         "every skipped photo names the note it matched: {body}"
     );
+    // The first pick asked the tagger once per photo; the repeat asked it
+    // nothing at all and minted no tag rows.
+    assert_eq!(
+        harness.tagger.text_calls().len(),
+        2,
+        "only the first pick's captions were classified"
+    );
+    assert_eq!(harness.tagger.image_calls().len(), 1);
+    let tag_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM tags WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_one(&harness.pool)
+        .await
+        .expect("count tag rows");
+    assert_eq!(tag_rows, 2, "a repeat pick creates no tag rows");
 }
 
 #[tokio::test]
@@ -968,4 +1154,144 @@ async fn picking_the_same_selection_twice_imports_it_once() {
     .expect("count notes per owner");
     assert_eq!(owners.len(), 2, "both accounts own rows: {owners:?}");
     assert!(owners.iter().all(|(_, count)| *count == 3), "{owners:?}");
+}
+
+/// A tagger that is down must not lose the photos: every note lands under Inbox
+/// and the pick still reports success.
+#[tokio::test]
+async fn a_tagger_failure_files_photos_under_inbox_and_the_pick_succeeds() {
+    let Some(harness) = Harness::connect_with(three_picks(), FakeTagger::failing()).await else {
+        return;
+    };
+    let user = harness.user("frank").await;
+    harness.connect_photos(&user).await;
+
+    let session_id = harness.start_pick(&user).await;
+    let (status, body) = harness.poll(&user, &session_id).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    assert_eq!(body["state"], "imported");
+    assert_eq!(body["notes_created"], 3);
+
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM tags WHERE user_id = $1 ORDER BY name")
+            .bind(user.id)
+            .fetch_all(&harness.pool)
+            .await
+            .expect("read tag names");
+    assert_eq!(
+        names,
+        vec!["Inbox".to_owned()],
+        "failed tagging falls back to Inbox, never google-photos"
+    );
+    let filed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notes n JOIN tags g ON g.id = n.tag_id \
+         WHERE n.user_id = $1 AND g.name = 'Inbox'",
+    )
+    .bind(user.id)
+    .fetch_one(&harness.pool)
+    .await
+    .expect("count Inbox-filed notes");
+    assert_eq!(filed, 3, "every photo is kept");
+}
+
+/// A runaway tagger cannot flood the grid: across a pick that commits one note
+/// per transaction, at most ten new content tags are created and the rest fall
+/// back to Inbox.
+#[tokio::test]
+async fn a_pick_creates_at_most_ten_new_tags() {
+    let picks: Vec<Pick> = (1..=12)
+        .map(|index| Pick {
+            id: format!("item-{index}"),
+            caption: Some(format!("photo {index}")),
+        })
+        .collect();
+    let Some(harness) = Harness::connect_with(picks, FakeTagger::numbered()).await else {
+        return;
+    };
+    let user = harness.user("grace").await;
+    harness.connect_photos(&user).await;
+
+    let session_id = harness.start_pick(&user).await;
+    let (status, body) = harness.poll(&user, &session_id).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    assert_eq!(body["state"], "imported");
+    assert_eq!(body["notes_created"], 12);
+
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT g.name, count(*) FROM notes n JOIN tags g ON g.id = n.tag_id \
+         WHERE n.user_id = $1 GROUP BY g.name ORDER BY g.name",
+    )
+    .bind(user.id)
+    .fetch_all(&harness.pool)
+    .await
+    .expect("read tags of picked photos");
+    let topics = counts
+        .iter()
+        .filter(|(name, _)| name.starts_with("Topic "))
+        .count();
+    assert_eq!(topics, 10, "ten new tags at most: {counts:?}");
+    let inbox = counts
+        .iter()
+        .find(|(name, _)| name == "Inbox")
+        .map(|(_, count)| *count);
+    assert_eq!(
+        inbox,
+        Some(2),
+        "overflow photos fall back to Inbox: {counts:?}"
+    );
+    assert!(
+        harness.tagger.image_calls().is_empty(),
+        "captioned picks never call vision"
+    );
+}
+
+/// Existing tag names are reused case-insensitively after normalization: the
+/// model answering `  food  ` must attach `Food`, not create a twin.
+#[tokio::test]
+async fn a_photo_caption_tag_reuses_an_existing_normalized_name() {
+    let picks = vec![Pick {
+        id: "dinner".to_owned(),
+        caption: Some("Dinner at the pier".to_owned()),
+    }];
+    let Some(harness) =
+        Harness::connect_with(picks, FakeTagger::named("  food  ", "Outdoors")).await
+    else {
+        return;
+    };
+    let user = harness.user("heidi").await;
+    harness.connect_photos(&user).await;
+    let category_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM categories WHERE user_id = $1 LIMIT 1")
+            .bind(user.id)
+            .fetch_one(&harness.pool)
+            .await
+            .expect("read category");
+    let existing_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO tags (id, user_id, category_id, name) VALUES ($1, $2, $3, 'Food')")
+        .bind(existing_id)
+        .bind(user.id)
+        .bind(category_id)
+        .execute(&harness.pool)
+        .await
+        .expect("seed existing tag");
+
+    let session_id = harness.start_pick(&user).await;
+    let (status, body) = harness.poll(&user, &session_id).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    assert_eq!(body["notes_created"], 1);
+
+    let tag_id: Uuid =
+        sqlx::query_scalar("SELECT tag_id FROM notes WHERE user_id = $1 AND dedupe_key = $2")
+            .bind(user.id)
+            .bind("photo:item:dinner")
+            .fetch_one(&harness.pool)
+            .await
+            .expect("read note tag");
+    assert_eq!(tag_id, existing_id, "the existing tag is reused");
+    let tag_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM tags WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_one(&harness.pool)
+        .await
+        .expect("count tag rows");
+    assert_eq!(tag_rows, 1, "no duplicate tag was created");
 }

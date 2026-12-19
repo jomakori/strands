@@ -31,7 +31,7 @@ pub const MAX_ITEMS_PER_INGEST: usize = 200;
 
 /// Model-supplied name used when nothing usable survived, and the fallback
 /// once an ingest has already created [`MAX_NEW_TAGS_PER_INGEST`] tags.
-const FALLBACK_TAG_NAME: &str = "Inbox";
+pub(crate) const FALLBACK_TAG_NAME: &str = "Inbox";
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/v1/ingest", post(ingest))
@@ -101,7 +101,10 @@ fn validate(request: &IngestRequest) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn load_tag_names(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<String>, AppError> {
+pub(crate) async fn load_tag_names(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+) -> Result<Vec<String>, AppError> {
     let names: Vec<String> =
         sqlx::query_scalar("SELECT name FROM tags WHERE user_id = $1 ORDER BY created_at")
             .bind(user_id)
@@ -130,7 +133,7 @@ async fn apply(
             .into_iter()
             .map(|(id, name)| (normalize_tag_name(&name), id))
             .collect(),
-        category_id,
+        category_id: Some(category_id),
         created: 0,
     };
 
@@ -268,7 +271,7 @@ pub(crate) async fn load_tag_summaries(
 /// The caller's tags keyed by normalized name, plus the new-tag budget.
 pub(crate) struct TagIndex {
     by_key: HashMap<String, Uuid>,
-    category_id: Uuid,
+    category_id: Option<Uuid>,
     created: usize,
 }
 
@@ -282,6 +285,17 @@ impl TagIndex {
         conn: &mut Transaction<'_, Postgres>,
         user_id: Uuid,
         category_id: Uuid,
+    ) -> Result<Self, AppError> {
+        Self::load_optional(conn, user_id, Some(category_id)).await
+    }
+
+    /// Like [`TagIndex::load`], but for importers that may need to resolve an
+    /// existing tag without a category: creating a new tag without one fails
+    /// with the clear "no category exists" error at resolve time.
+    pub(crate) async fn load_optional(
+        conn: &mut Transaction<'_, Postgres>,
+        user_id: Uuid,
+        category_id: Option<Uuid>,
     ) -> Result<Self, AppError> {
         let rows: Vec<(Uuid, String)> =
             sqlx::query_as("SELECT id, name FROM tags WHERE user_id = $1")
@@ -299,6 +313,23 @@ impl TagIndex {
         })
     }
 
+    /// New tags this index has created so far; importers that commit one item
+    /// per transaction carry the count forward to keep the per-request budget.
+    pub(crate) fn set_created(&mut self, created: usize) {
+        self.created = created;
+    }
+
+    pub(crate) fn created(&self) -> usize {
+        self.created
+    }
+
+    /// Undo the in-memory record of a tag whose transaction was rolled back.
+    pub(crate) fn forget_new(&mut self, key: &str) {
+        if self.by_key.remove(key).is_some() {
+            self.created = self.created.saturating_sub(1);
+        }
+    }
+
     /// The id for `raw`, creating the tag only when the name is genuinely new
     /// and the per-ingest budget allows it; otherwise file under Inbox.
     pub(crate) async fn resolve(
@@ -307,6 +338,17 @@ impl TagIndex {
         user_id: Uuid,
         raw: &str,
     ) -> Result<Uuid, AppError> {
+        Ok(self.resolve_tracked(conn, user_id, raw).await?.0)
+    }
+
+    /// Like [`TagIndex::resolve`], also naming the map key when this call
+    /// created the tag (so a rolled-back savepoint can be forgotten).
+    pub(crate) async fn resolve_tracked(
+        &mut self,
+        conn: &mut Transaction<'_, Postgres>,
+        user_id: Uuid,
+        raw: &str,
+    ) -> Result<(Uuid, Option<String>), AppError> {
         let mut cleaned = clean_tag_name(raw).unwrap_or_else(|| FALLBACK_TAG_NAME.to_owned());
         let mut key = normalize_tag_name(&cleaned);
 
@@ -316,57 +358,25 @@ impl TagIndex {
         }
 
         if let Some(id) = self.by_key.get(&key) {
-            return Ok(*id);
+            return Ok((*id, None));
         }
 
+        let category_id = self.category_id.ok_or_else(|| {
+            AppError::BadRequest("no category exists to file a new tag under".into())
+        })?;
         let id = Uuid::new_v4();
         sqlx::query("INSERT INTO tags (id, user_id, category_id, name) VALUES ($1, $2, $3, $4)")
             .bind(id)
             .bind(user_id)
-            .bind(self.category_id)
+            .bind(category_id)
             .bind(&cleaned)
             .execute(&mut **conn)
             .await?;
 
         self.created += 1;
-        self.by_key.insert(key, id);
-        Ok(id)
+        self.by_key.insert(key.clone(), id);
+        Ok((id, Some(key)))
     }
-}
-
-/// The id of the tag named exactly `name`, creating it on first use.
-///
-/// Importers file everything under a fixed source tag (`whatsapp`,
-/// `google-photos`) instead of model-derived labels. Matching on the exact
-/// name keeps that slug case-exact, and the lookup-before-insert makes repeat
-/// imports reuse the same row. Unlike [`TagIndex`] this ignores
-/// normalization, so an old `WhatsApp` tag cannot rename the slug.
-pub(crate) async fn ensure_exact_tag(
-    conn: &mut Transaction<'_, Postgres>,
-    user_id: Uuid,
-    category_id: Uuid,
-    name: &str,
-) -> Result<Uuid, AppError> {
-    if let Some(id) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM tags WHERE user_id = $1 AND name = $2 ORDER BY created_at LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(name)
-    .fetch_optional(&mut **conn)
-    .await?
-    {
-        return Ok(id);
-    }
-
-    let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO tags (id, user_id, category_id, name) VALUES ($1, $2, $3, $4)")
-        .bind(id)
-        .bind(user_id)
-        .bind(category_id)
-        .bind(name)
-        .execute(&mut **conn)
-        .await?;
-    Ok(id)
 }
 
 #[cfg(test)]

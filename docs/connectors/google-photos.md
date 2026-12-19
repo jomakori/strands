@@ -138,6 +138,23 @@ An album is optional. The grid's footer links to the connector screen, which
 still hosts the unbound pick for photos that belong in the library but in no
 album.
 
+## Tags come from the photo's content
+
+A picked photo is categorized by the same tagging path as any other strand; the
+connector is provenance, never a category. No `google-photos` tag is created on
+import.
+
+- **Captioned photo:** the caption text alone goes to the text tagger. The note
+  body's provenance lines (`Google Photos · …`) and capture dates are never sent.
+- **Captionless photo:** the stored preview bytes, with their real MIME type, go
+  to the vision alias (`claude-haiku-4-5`) for one short tag name.
+- **Reuse and budget:** a name matching an existing tag after normalization is
+  attached, not recreated; at most ten new tag names are created per pick.
+- **Failure:** if the tagger is unreachable the photo still imports, filed under
+  `Inbox`.
+- **Dedupe:** a photo already imported is skipped before any tagging call, and a
+  skipped or failed write creates no tag row.
+
 ## Credentials the deploy supplies
 
 - `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`

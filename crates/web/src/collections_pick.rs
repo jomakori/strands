@@ -202,7 +202,7 @@ fn NewAlbum(oncreated: EventHandler<()>) -> Element {
 ///
 /// Adding is a pick bound to this album (`POST …/collections/{id}/pick`): Google
 /// still owns the choosing, because its API publishes no album listing, but the
-/// photos come back filed here rather than into whatever tag the import guessed.
+/// photos come back filed here; their tag still comes from the photo's content.
 #[component]
 fn AlbumView(collection_id: Uuid, name: String, onback: EventHandler<MouseEvent>) -> Element {
     let mut attempt = use_signal(|| 0_u32);

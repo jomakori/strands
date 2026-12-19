@@ -5,6 +5,8 @@
 //! allowlist's job in `bridge.rs`. This module only stores what the allowlist
 //! already approved.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use strands_core::{Note, Source};
@@ -12,15 +14,13 @@ use uuid::Uuid;
 
 use crate::connectors::ledger;
 use crate::error::AppError;
-use crate::ingest::ensure_exact_tag;
+use crate::ingest::{FALLBACK_TAG_NAME, TagIndex, load_tag_names};
 use crate::secrets::{CURRENT_KEY_VERSION, Opened, SecretError, SecretKey};
+use crate::tagging::{TagItem, Tagger, assign_batches};
 use crate::whatsapp::bridge::{AllowList, ChatSummary, Jid};
 
 /// The `connectors.kind` this module owns.
 pub const CONNECTOR_KIND: &str = "whatsapp";
-
-/// Exact source tag every imported message is filed under.
-const IMPORT_TAG: &str = "whatsapp";
 
 /// Seals and opens connector secrets in one account's context.
 ///
@@ -381,24 +381,27 @@ pub struct WriteOutcome {
 }
 
 /// Write one import pass inside a transaction: a thread per chat, one note per
-/// message, deduped by message id.
+/// message, deduped by message id and tagged by its content.
 ///
-/// Redeliveries and re-imports collide on `(user_id, dedupe_key)` and insert
-/// nothing, which is what makes a second "Sync now" safe; `notes_created`
-/// counts only real insertions.
+/// Messages already imported are filtered out before any model call. The rest
+/// are classified in `BATCH_SIZE` chunks; a tagger failure falls back to `Inbox`
+/// so the import still succeeds. A redelivery that collides on
+/// `(user_id, dedupe_key)` rolls its savepoint back, so it creates no tag row
+/// either; `notes_created` counts only real insertions.
 pub async fn write_messages(
     pool: &PgPool,
+    tagger: &dyn Tagger,
     user_id: Uuid,
     category_id: Uuid,
     chats: &[(StoredChat, Vec<crate::whatsapp::bridge::BufferedMessage>)],
 ) -> Result<WriteOutcome, AppError> {
-    let mut tx = pool.begin().await?;
-    let tag_id = ensure_exact_tag(&mut tx, user_id, category_id, IMPORT_TAG).await?;
-
     let mut outcome = WriteOutcome::default();
-    for (chat, messages) in chats {
-        let mut newest: Option<DateTime<Utc>> = None;
-        for message in messages {
+
+    // Flatten candidates first: dedupe keys come from chat and message ids, and
+    // an already-imported message must never reach the tagger.
+    let mut candidates: Vec<(usize, usize, String)> = Vec::new();
+    for (chat_index, (chat, messages)) in chats.iter().enumerate() {
+        for (message_index, message) in messages.iter().enumerate() {
             if message.body.trim().is_empty() {
                 // Attachments are not downloaded, so a message that is only an
                 // attachment imports as nothing — but it is counted, so the
@@ -408,9 +411,80 @@ pub async fn write_messages(
                 }
                 continue;
             }
+            candidates.push((
+                chat_index,
+                message_index,
+                format!("whatsapp:{}:{}", chat.jid, message.message_id),
+            ));
+        }
+    }
+
+    let keys: Vec<String> = candidates.iter().map(|(_, _, key)| key.clone()).collect();
+    let already: HashSet<String> = if keys.is_empty() {
+        HashSet::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT dedupe_key FROM notes WHERE user_id = $1 AND dedupe_key = ANY($2)",
+        )
+        .bind(user_id)
+        .bind(&keys)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    let pending: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, key))| !already.contains(key))
+        .map(|(position, _)| position)
+        .collect();
+
+    let mut names: HashMap<String, String> = HashMap::new();
+    if !pending.is_empty() {
+        let existing = load_tag_names(pool, user_id).await?;
+        let items: Vec<TagItem> = pending
+            .iter()
+            .map(|position| {
+                let (chat_index, message_index, _) = &candidates[*position];
+                TagItem {
+                    body: chats[*chat_index].1[*message_index].body.clone(),
+                }
+            })
+            .collect();
+        let assigned = match assign_batches(tagger, &existing, &items).await {
+            Ok(names) => names,
+            Err(_) => vec![FALLBACK_TAG_NAME.to_owned(); items.len()],
+        };
+        for (position, name) in pending.iter().zip(assigned) {
+            names.insert(candidates[*position].2.clone(), name);
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    let mut index = TagIndex::load(&mut tx, user_id, category_id).await?;
+
+    for (chat, messages) in chats {
+        let mut newest: Option<DateTime<Utc>> = None;
+        for message in messages {
+            if message.body.trim().is_empty() {
+                continue;
+            }
+            let dedupe_key = format!("whatsapp:{}:{}", chat.jid, message.message_id);
+            let Some(name) = names.get(&dedupe_key) else {
+                // Already imported before this pass: no model call, no tag row.
+                continue;
+            };
             let note = Note::new(message.body.clone(), Source::WhatsApp)
                 .map_err(|error| AppError::BadRequest(error.to_string()))?;
-            let dedupe_key = format!("whatsapp:{}:{}", chat.jid, message.message_id);
+
+            // The savepoint makes tag creation atomic with the note insert: a
+            // redelivery that loses the ON CONFLICT race rolls back any tag row
+            // the resolve created, leaving a skipped message with no tag.
+            sqlx::query("SAVEPOINT whatsapp_message")
+                .execute(&mut *tx)
+                .await?;
+            let (tag_id, created_key) = index.resolve_tracked(&mut tx, user_id, name).await?;
             let inserted: Option<Uuid> = sqlx::query_scalar(
                 "INSERT INTO notes \
                     (id, user_id, tag_id, kind, body, occurred_at, source, external_id, \
@@ -435,8 +509,20 @@ pub async fn write_messages(
             .fetch_optional(&mut *tx)
             .await?;
             let Some(note_id) = inserted else {
+                sqlx::query("ROLLBACK TO SAVEPOINT whatsapp_message")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT whatsapp_message")
+                    .execute(&mut *tx)
+                    .await?;
+                if let Some(key) = created_key {
+                    index.forget_new(&key);
+                }
                 continue;
             };
+            sqlx::query("RELEASE SAVEPOINT whatsapp_message")
+                .execute(&mut *tx)
+                .await?;
 
             // Every message is its own strand: a fresh thread titled from the
             // message, holding this one note. The thread is created only after
