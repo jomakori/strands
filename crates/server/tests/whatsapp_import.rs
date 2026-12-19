@@ -26,6 +26,8 @@ use strands_server::app::{AppState, router};
 use strands_server::auth::identity::BoxFuture;
 use strands_server::auth::{AuthError, ConsentRequest, Identity, IdentityProvider};
 use strands_server::config::AuthConfig;
+use strands_server::llm::{BoxFuture as LlmFuture, LlmError};
+use strands_server::tagging::{ImageInput, TagItem, Tagger};
 use strands_server::whatsapp::bridge::{
     BufferedMessage, ChatSummary, Jid, LinkState, MediaKind, Registry, SessionFactory,
     WhatsAppError, WhatsAppSession,
@@ -190,11 +192,104 @@ impl SessionFactory for FakeFactory {
     }
 }
 
+/// Deterministic stand-in for the model that classifies message text. It
+/// records every batch it is handed, so tests can prove a duplicate redelivery
+/// never reaches it, and answers a fixed name or numbered names.
+struct FakeTagger {
+    calls: Mutex<Vec<Vec<String>>>,
+    fail: bool,
+    numbered: bool,
+    fixed: String,
+    next_topic: AtomicUsize,
+}
+
+impl FakeTagger {
+    fn new() -> Self {
+        Self::named("Food")
+    }
+
+    fn named(name: &str) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            fail: false,
+            numbered: false,
+            fixed: name.to_owned(),
+            next_topic: AtomicUsize::new(0),
+        }
+    }
+
+    fn failing() -> Self {
+        Self {
+            fail: true,
+            ..Self::new()
+        }
+    }
+
+    fn numbered() -> Self {
+        Self {
+            numbered: true,
+            ..Self::new()
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().expect("tagger calls lock").len()
+    }
+
+    fn seen(&self) -> Vec<Vec<String>> {
+        self.calls.lock().expect("tagger calls lock").clone()
+    }
+}
+
+impl Tagger for FakeTagger {
+    fn model_alias(&self) -> &str {
+        "test/fake-tagger"
+    }
+
+    fn assign<'a>(
+        &'a self,
+        _existing: &'a [String],
+        items: &'a [TagItem],
+    ) -> LlmFuture<'a, Result<Vec<String>, LlmError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .expect("tagger calls lock")
+                .push(items.iter().map(|item| item.body.clone()).collect());
+            if self.fail {
+                return Err(LlmError::Request("fake tagger unavailable".into()));
+            }
+            Ok(items
+                .iter()
+                .map(|_| {
+                    if self.numbered {
+                        format!(
+                            "Topic {}",
+                            self.next_topic.fetch_add(1, Ordering::SeqCst) + 1
+                        )
+                    } else {
+                        self.fixed.clone()
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn assign_image<'a>(
+        &'a self,
+        _existing: &'a [String],
+        _image: ImageInput<'a>,
+    ) -> LlmFuture<'a, Result<String, LlmError>> {
+        Box::pin(async move { Ok("Photo".to_owned()) })
+    }
+}
+
 struct Harness {
     pool: PgPool,
     app: Router,
     factory: Arc<FakeFactory>,
     whatsapp: Arc<Registry>,
+    tagger: Arc<FakeTagger>,
 }
 
 /// Stands in for the browser-facing provider; no route here reaches it.
@@ -217,6 +312,10 @@ impl IdentityProvider for UnusedIdentity {
 
 impl Harness {
     async fn connect() -> Option<Self> {
+        Self::connect_with(Arc::new(FakeTagger::new())).await
+    }
+
+    async fn connect_with(tagger: Arc<FakeTagger>) -> Option<Self> {
         let pool = common::connect("whatsapp_import").await?;
         let factory = Arc::new(FakeFactory::new());
         let whatsapp = Arc::new(Registry::new(factory.clone()));
@@ -237,12 +336,14 @@ impl Harness {
                 strands_server::llm::LiteLlmClient::new("http://unused.invalid", "unused"),
             )),
         )
+        .with_tagger(tagger.clone())
         .with_whatsapp(whatsapp.clone(), cipher);
         Some(Self {
             pool,
             app: router(state),
             factory,
             whatsapp,
+            tagger,
         })
     }
 
@@ -526,8 +627,8 @@ async fn allowlisted_chat_imports_once_and_others_never() {
     assert_eq!(report.notes_created, 0, "re-delivery must not duplicate");
     assert_eq!(note_count(&harness.pool, user.id).await, 2);
 
-    // The text reached the note, and the note is on the whatsapp source tag, so
-    // the import went through the shared tagging path rather than beside it.
+    // The text reached the note, and the note is filed under the tag the tagger
+    // read out of that text — never under a fixed whatsapp source tag.
     let bodies: Vec<String> = sqlx::query_scalar(
         "SELECT body FROM notes WHERE user_id = $1 AND dedupe_key LIKE 'whatsapp:%' ORDER BY body",
     )
@@ -552,7 +653,28 @@ async fn allowlisted_chat_imports_once_and_others_never() {
     .fetch_optional(&harness.pool)
     .await
     .expect("read tag of imported notes");
-    assert_eq!(tag.as_deref(), Some("whatsapp"));
+    assert_eq!(tag.as_deref(), Some("Food"));
+
+    let source_tag_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tags WHERE user_id = $1 AND name = 'whatsapp'")
+            .bind(user.id)
+            .fetch_one(&harness.pool)
+            .await
+            .expect("count source-named tags");
+    assert_eq!(source_tag_rows, 0, "source is provenance, not a category");
+
+    let seen = harness.tagger.seen();
+    assert_eq!(seen.len(), 1, "re-delivery must not reach the tagger");
+    let mut first_batch = seen[0].clone();
+    first_batch.sort();
+    assert_eq!(
+        first_batch,
+        vec![
+            "Bring the insurance card".to_owned(),
+            "Dentist moved to Thursday".to_owned()
+        ],
+        "the tagger sees message texts only"
+    );
 }
 
 #[tokio::test]
@@ -584,7 +706,7 @@ async fn every_message_becomes_its_own_thread_with_one_note() {
         "SELECT t.id, t.title, count(n.id) \
          FROM threads t JOIN notes n ON n.thread_id = t.id \
          JOIN tags g ON g.id = t.tag_id \
-         WHERE t.user_id = $1 AND g.name = 'whatsapp' \
+         WHERE t.user_id = $1 AND g.name = 'Food' \
          GROUP BY t.id, t.title ORDER BY t.title",
     )
     .bind(user.id)
@@ -604,14 +726,22 @@ async fn every_message_becomes_its_own_thread_with_one_note() {
     );
 
     let tag_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tags WHERE user_id = $1 AND name = 'Food'")
+            .bind(user.id)
+            .fetch_one(&harness.pool)
+            .await
+            .expect("count the content tag");
+    assert_eq!(tag_rows, 1, "one content tag shared by all three messages");
+    let source_tag_rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM tags WHERE user_id = $1 AND name = 'whatsapp'")
             .bind(user.id)
             .fetch_one(&harness.pool)
             .await
             .expect("count the source tag");
-    assert_eq!(tag_rows, 1, "tag creation is idempotent and case-exact");
+    assert_eq!(source_tag_rows, 0, "no whatsapp source tag is created");
 
-    // Re-delivery creates no extra note and no orphan thread.
+    // Re-delivery creates no extra note and no orphan thread, and never asks the
+    // tagger again.
     session.push(vec![
         message(ALLOWED, "S1", "Dinner at seven", 1),
         message(ALLOWED, "S3", "See you there", 3),
@@ -619,6 +749,11 @@ async fn every_message_becomes_its_own_thread_with_one_note() {
     let (status, report) = harness.import(&user).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(report.notes_created, 0);
+    assert_eq!(
+        harness.tagger.call_count(),
+        1,
+        "a duplicate redelivery skips before any model call"
+    );
     let thread_count: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE user_id = $1")
         .bind(user.id)
         .fetch_one(&harness.pool)
@@ -1422,4 +1557,205 @@ async fn allowlist_and_import_are_scoped_to_the_caller() {
     assert_eq!(status, StatusCode::OK, "import failed: {report:?}");
     assert_eq!(report.notes_created, 1);
     assert_eq!(note_count(&harness.pool, first.id).await, 1);
+}
+
+/// The tag comes from the message text, never from the connector: the same
+/// words that would make a "whatsapp" source tag a lie make a content tag true.
+#[tokio::test]
+async fn a_message_files_under_a_content_tag_and_redelivery_skips_the_tagger() {
+    let Some(harness) = Harness::connect_with(Arc::new(FakeTagger::named("Food"))).await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+    session.push(vec![message(ALLOWED, "K1", "the cardamom buns recipe", 1)]);
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED]).await,
+        StatusCode::OK
+    );
+
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK, "import failed: {report:?}");
+    assert_eq!(report.notes_created, 1);
+
+    let tag: Option<String> = sqlx::query_scalar(
+        "SELECT g.name FROM notes n JOIN tags g ON g.id = n.tag_id \
+         WHERE n.user_id = $1 AND n.dedupe_key LIKE 'whatsapp:%'",
+    )
+    .bind(user.id)
+    .fetch_optional(&harness.pool)
+    .await
+    .expect("read tag of imported note");
+    assert_eq!(tag.as_deref(), Some("Food"));
+
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM tags WHERE user_id = $1 ORDER BY name")
+            .bind(user.id)
+            .fetch_all(&harness.pool)
+            .await
+            .expect("read tag names");
+    assert_eq!(
+        names,
+        vec!["Food".to_owned()],
+        "only the content tag exists — no whatsapp tag row"
+    );
+    assert_eq!(
+        harness.tagger.seen(),
+        vec![vec!["the cardamom buns recipe".to_owned()]],
+        "the tagger sees message text only"
+    );
+
+    // Same message delivered again: skipped before any model call, and no
+    // extra tag row appears.
+    session.push(vec![message(ALLOWED, "K1", "the cardamom buns recipe", 1)]);
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report.notes_created, 0);
+    assert_eq!(
+        harness.tagger.call_count(),
+        1,
+        "a duplicate redelivery skips before any model call"
+    );
+    let tag_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM tags WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_one(&harness.pool)
+        .await
+        .expect("count tag rows");
+    assert_eq!(tag_rows, 1, "a skipped duplicate creates no tag rows");
+}
+
+/// A tagger that is down must not lose the message: the note lands under Inbox
+/// and the import reports success.
+#[tokio::test]
+async fn a_tagger_failure_files_under_inbox_and_the_import_still_succeeds() {
+    let Some(harness) = Harness::connect_with(Arc::new(FakeTagger::failing())).await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+    session.push(vec![message(ALLOWED, "F1", "Dentist moved to Thursday", 1)]);
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED]).await,
+        StatusCode::OK
+    );
+
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK, "import failed: {report:?}");
+    assert_eq!(report.notes_created, 1, "the note is kept: {report:?}");
+    assert_eq!(note_count(&harness.pool, user.id).await, 1);
+
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM tags WHERE user_id = $1 ORDER BY name")
+            .bind(user.id)
+            .fetch_all(&harness.pool)
+            .await
+            .expect("read tag names");
+    assert_eq!(
+        names,
+        vec!["Inbox".to_owned()],
+        "failed tagging falls back to Inbox, never the source name"
+    );
+}
+
+/// A runaway tagger cannot flood the grid: at most ten new content tags are
+/// created per import, the rest of the messages fall back to Inbox.
+#[tokio::test]
+async fn a_whatsapp_import_creates_at_most_ten_new_tags() {
+    let Some(harness) = Harness::connect_with(Arc::new(FakeTagger::numbered())).await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+    session.push(
+        (1..=12)
+            .map(|index| {
+                message(
+                    ALLOWED,
+                    &format!("B{index}"),
+                    &format!("message {index}"),
+                    index,
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED]).await,
+        StatusCode::OK
+    );
+
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK, "import failed: {report:?}");
+    assert_eq!(report.notes_created, 12);
+
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT g.name, count(*) FROM notes n JOIN tags g ON g.id = n.tag_id \
+         WHERE n.user_id = $1 GROUP BY g.name ORDER BY g.name",
+    )
+    .bind(user.id)
+    .fetch_all(&harness.pool)
+    .await
+    .expect("read tags of imported notes");
+    let topics = counts
+        .iter()
+        .filter(|(name, _)| name.starts_with("Topic "))
+        .count();
+    assert_eq!(topics, 10, "ten new tags at most: {counts:?}");
+    let inbox = counts
+        .iter()
+        .find(|(name, _)| name == "Inbox")
+        .map(|(_, count)| *count);
+    assert_eq!(
+        inbox,
+        Some(2),
+        "overflow messages fall back to Inbox: {counts:?}"
+    );
+}
+
+/// Existing tag names are reused case-insensitively after normalization: the
+/// model answering `  food  ` must attach `Food`, not create a twin.
+#[tokio::test]
+async fn a_whatsapp_content_tag_reuses_an_existing_normalized_name() {
+    let Some(harness) = Harness::connect_with(Arc::new(FakeTagger::named("  food  "))).await else {
+        return;
+    };
+    let user = harness.user().await;
+    let category_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM categories WHERE user_id = $1 LIMIT 1")
+            .bind(user.id)
+            .fetch_one(&harness.pool)
+            .await
+            .expect("read category");
+    let existing_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO tags (id, user_id, category_id, name) VALUES ($1, $2, $3, 'Food')")
+        .bind(existing_id)
+        .bind(user.id)
+        .bind(category_id)
+        .execute(&harness.pool)
+        .await
+        .expect("seed existing tag");
+
+    let session = harness.open_session(&user).await;
+    session.push(vec![message(ALLOWED, "N1", "the cardamom buns recipe", 1)]);
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED]).await,
+        StatusCode::OK
+    );
+    let (status, report) = harness.import(&user).await;
+    assert_eq!(status, StatusCode::OK, "import failed: {report:?}");
+    assert_eq!(report.notes_created, 1);
+
+    let tag_id: Uuid = sqlx::query_scalar(
+        "SELECT tag_id FROM notes WHERE user_id = $1 AND dedupe_key LIKE 'whatsapp:%'",
+    )
+    .bind(user.id)
+    .fetch_one(&harness.pool)
+    .await
+    .expect("read note tag");
+    assert_eq!(tag_id, existing_id, "the existing tag is reused");
+    let tag_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM tags WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_one(&harness.pool)
+        .await
+        .expect("count tag rows");
+    assert_eq!(tag_rows, 1, "no duplicate tag was created");
 }

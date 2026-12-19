@@ -14,6 +14,6 @@ pub mod picker;
 pub use google::GooglePicker;
 pub use picker::{
     MAX_THUMBNAIL_BYTES, PHOTOS_SCOPE, PhotosError, PickedItem, PickerApi, PickerFuture,
-    PickerSession, SOURCE_TAG, SessionStatus, Thumbnail, UnconfiguredPicker, dedupe_key, note_body,
-    tag_hint, thumbnail_url,
+    PickerSession, SessionStatus, Thumbnail, UnconfiguredPicker, caption, dedupe_key, note_body,
+    thumbnail_url,
 };

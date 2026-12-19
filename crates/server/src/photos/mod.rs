@@ -43,7 +43,7 @@ use sqlx::{Postgres, Transaction};
 use strands_api_types::{PhotoPickResult, PhotoPickState, PhotoSession, PickedPhoto};
 use strands_connector_photos::picker::BASE_URL_WINDOW_MINUTES;
 use strands_connector_photos::{
-    PhotosError, PickedItem, PickerApi, PickerSession, SOURCE_TAG, Thumbnail, dedupe_key, note_body,
+    PhotosError, PickedItem, PickerApi, PickerSession, Thumbnail, caption, dedupe_key, note_body,
 };
 use strands_core::{Note, NoteKind, Source};
 use uuid::Uuid;
@@ -52,7 +52,8 @@ use crate::app::AppState;
 use crate::auth::CurrentUser;
 use crate::connectors::ledger;
 use crate::error::AppError;
-use crate::ingest::{ensure_exact_tag, load_tag_summaries};
+use crate::ingest::{FALLBACK_TAG_NAME, TagIndex, load_tag_names, load_tag_summaries};
+use crate::tagging::{ImageInput, TagItem, Tagger, assign_batches, clean_tag_name};
 
 /// `connectors.kind` for this lane; also the `source` label stored in meta.
 /// `pub(crate)` so the connector's status check reads the same row this lane
@@ -347,7 +348,9 @@ async fn import_items(
     let mut skipped = 0usize;
     let mut tag_ids: Vec<Uuid> = Vec::new();
     let mut picked: Vec<PickedPhoto> = Vec::new();
-    let mut photos_tag_id: Option<Uuid> = None;
+    // New tags created by this pick; each item commits in its own transaction so
+    // the budget counter is carried across items explicitly.
+    let mut created_tags = 0usize;
     let mut originals: Vec<(Uuid, String)> = Vec::new();
 
     for item in items {
@@ -389,11 +392,17 @@ async fn import_items(
             Err(error) => return Err(picker_error(error, "downloading a photo preview")),
         };
 
+        // Tag only the photo's content: the caption text when it has one, the
+        // preview bytes through vision otherwise. Provenance lines in the note
+        // body (`Google Photos · …`, `Photo, …`) never reach the tagger.
+        let existing = load_tag_names(&state.pool, user_id).await?;
+        let name = classify_photo(state.tagger.as_ref(), &existing, item, &thumbnail).await;
+
         let mut tx = state.pool.begin().await?;
-        let tag_id = photos_tag(&mut tx, user_id, category_id, &mut photos_tag_id).await?;
-        if !tag_ids.contains(&tag_id) {
-            tag_ids.push(tag_id);
-        }
+        let mut index = TagIndex::load_optional(&mut tx, user_id, category_id).await?;
+        index.set_created(created_tags);
+        let tag_id = index.resolve(&mut tx, user_id, &name).await?;
+        let tags_after = index.created();
         let note = Note::new(note_body(item), Source::GooglePhotos)?;
         let title = note.title();
         match write_item(
@@ -408,7 +417,12 @@ async fn import_items(
         .await?
         {
             Some(note_id) => {
+                tx.commit().await?;
+                created_tags = tags_after;
                 created += 1;
+                if !tag_ids.contains(&tag_id) {
+                    tag_ids.push(tag_id);
+                }
                 originals.push((note_id, item.base_url.clone()));
                 picked.push(PickedPhoto {
                     note_id,
@@ -417,28 +431,33 @@ async fn import_items(
                     created: true,
                 });
             }
-            // The conflict says the note exists; its id is what lets the client
-            // still show the photo as one of this pick's items.
+            // The conflict says the note exists: roll the transaction back so
+            // any tag row resolved here is discarded, then report the existing
+            // note so the client still shows it.
             None => {
+                tx.rollback().await?;
                 skipped += 1;
-                let existing: Option<Uuid> = sqlx::query_scalar(
-                    "SELECT id FROM notes WHERE user_id = $1 AND dedupe_key = $2",
+                let existing: Option<(Uuid, Uuid)> = sqlx::query_as(
+                    "SELECT id, tag_id FROM notes WHERE user_id = $1 AND dedupe_key = $2",
                 )
                 .bind(user_id)
                 .bind(dedupe_key(item))
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&state.pool)
                 .await?;
-                if let Some(note_id) = existing {
+                if let Some((note_id, existing_tag_id)) = existing {
+                    if !tag_ids.contains(&existing_tag_id) {
+                        tag_ids.push(existing_tag_id);
+                    }
                     picked.push(PickedPhoto {
                         note_id,
                         title,
-                        tag_id,
+                        tag_id: existing_tag_id,
                         created: false,
                     });
                 }
+                continue;
             }
         }
-        tx.commit().await?;
 
         // The original is fetched once the note's own transaction commits.
         for (note_id, base_url) in originals.drain(..) {
@@ -452,6 +471,40 @@ async fn import_items(
         tags: tag_ids,
         picked,
     })
+}
+
+/// The content tag name for one picked photo: the caption's text tag, or a
+/// vision tag from the preview bytes when there is no caption. A tagger failure
+/// falls back to `Inbox` so the import still lands the note.
+async fn classify_photo(
+    tagger: &dyn Tagger,
+    existing: &[String],
+    item: &PickedItem,
+    thumbnail: &Thumbnail,
+) -> String {
+    if let Some(caption) = caption(item) {
+        let items = [TagItem {
+            body: caption.to_owned(),
+        }];
+        return match assign_batches(tagger, existing, &items).await {
+            Ok(mut names) => names.pop().unwrap_or_else(|| FALLBACK_TAG_NAME.to_owned()),
+            Err(_) => FALLBACK_TAG_NAME.to_owned(),
+        };
+    }
+
+    match tagger
+        .assign_image(
+            existing,
+            ImageInput {
+                content_type: &thumbnail.content_type,
+                bytes: &thumbnail.bytes,
+            },
+        )
+        .await
+    {
+        Ok(raw) => clean_tag_name(&raw).unwrap_or_else(|| FALLBACK_TAG_NAME.to_owned()),
+        Err(_) => FALLBACK_TAG_NAME.to_owned(),
+    }
 }
 
 /// Store a picked photo's original bytes, keeping the preview if that fails.
@@ -483,24 +536,6 @@ async fn store_original(
         }
         Err(error) => eprintln!("strands: skipped the original for {note_id}: {error}"),
     }
-}
-
-/// The one source tag every picked photo lands under, created on first use in
-/// the user's first category. Captions and clock hints never become tags.
-async fn photos_tag(
-    conn: &mut Transaction<'_, Postgres>,
-    user_id: Uuid,
-    category_id: Option<Uuid>,
-    cached: &mut Option<Uuid>,
-) -> Result<Uuid, AppError> {
-    if let Some(tag_id) = *cached {
-        return Ok(tag_id);
-    }
-    let category_id = category_id
-        .ok_or_else(|| AppError::BadRequest("no category exists to file a new tag under".into()))?;
-    let tag_id = ensure_exact_tag(conn, user_id, category_id, SOURCE_TAG).await?;
-    *cached = Some(tag_id);
-    Ok(tag_id)
 }
 
 /// Insert one photo note, its thread and its preview; `None` when the item was

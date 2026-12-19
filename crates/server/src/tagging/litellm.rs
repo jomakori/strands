@@ -2,10 +2,16 @@
 
 use crate::llm::{BoxFuture, LiteLlmClient, LlmError};
 
-use super::{TagItem, Tagger, build_tag_prompt, parse_tag_names};
+use super::{
+    ImageInput, TagItem, Tagger, build_tag_prompt, build_vision_prompt, parse_tag_names,
+    parse_vision_tag,
+};
 
 /// LiteLLM alias tagging calls, and only tagging calls (ticket T9).
 pub const TAGGING_MODEL_ALIAS: &str = "qwen3.6-35b-local";
+
+/// LiteLLM alias for classifying a captionless photo by its preview bytes.
+pub const VISION_MODEL_ALIAS: &str = "claude-haiku-4-5";
 
 pub struct LiteLlmTagger {
     client: LiteLlmClient,
@@ -40,6 +46,21 @@ impl Tagger for LiteLlmTagger {
             let prompt = build_tag_prompt(existing, items);
             let reply = self.client.complete(&self.model_alias, &prompt).await?;
             parse_tag_names(&reply, items.len())
+        })
+    }
+
+    fn assign_image<'a>(
+        &'a self,
+        existing: &'a [String],
+        image: ImageInput<'a>,
+    ) -> BoxFuture<'a, Result<String, LlmError>> {
+        Box::pin(async move {
+            let prompt = build_vision_prompt(existing);
+            let reply = self
+                .client
+                .complete_image(VISION_MODEL_ALIAS, &prompt, image.content_type, image.bytes)
+                .await?;
+            parse_vision_tag(&reply)
         })
     }
 }

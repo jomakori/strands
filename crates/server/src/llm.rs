@@ -6,6 +6,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
 /// Boxed future so the model traits stay object-safe (`Arc<dyn …>`).
@@ -48,13 +50,50 @@ impl LiteLlmClient {
 
     /// One user message in, one assistant message out.
     pub async fn complete(&self, model: &str, prompt: &str) -> Result<String, LlmError> {
-        let body = ChatRequest {
-            model,
-            messages: &[ChatMessage {
-                role: "user",
-                content: prompt,
-            }],
-        };
+        let messages = [ChatMessage {
+            role: "user",
+            content: serde_json::Value::String(prompt.to_owned()),
+        }];
+        self.send(model, &messages).await
+    }
+
+    /// One user message carrying a prompt and an image data URI, in the
+    /// OpenAI-compatible content-parts shape LiteLLM accepts.
+    pub async fn complete_image(
+        &self,
+        model: &str,
+        prompt: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<String, LlmError> {
+        if !content_type.starts_with("image/") {
+            return Err(LlmError::Request(format!(
+                "image content type must be an image mime, got {content_type}"
+            )));
+        }
+        if bytes.is_empty() {
+            return Err(LlmError::Request("image bytes are empty".into()));
+        }
+        let encoded = BASE64.encode(bytes);
+        let messages = [ChatMessage {
+            role: "user",
+            content: serde_json::json!([
+                {"type": "text", "text": prompt},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{content_type};base64,{encoded}")}
+                }
+            ]),
+        }];
+        self.send(model, &messages).await
+    }
+
+    async fn send<'a>(
+        &self,
+        model: &'a str,
+        messages: &'a [ChatMessage<'a>],
+    ) -> Result<String, LlmError> {
+        let body = ChatRequest { model, messages };
 
         let response = self
             .client
@@ -96,7 +135,7 @@ struct ChatRequest<'a> {
 #[derive(Serialize)]
 struct ChatMessage<'a> {
     role: &'a str,
-    content: &'a str,
+    content: serde_json::Value,
 }
 
 #[derive(Deserialize)]

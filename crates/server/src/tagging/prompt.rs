@@ -6,7 +6,7 @@
 
 use crate::llm::LlmError;
 
-use super::TagItem;
+use super::{TagItem, clean_tag_name};
 
 /// Cap on an item body shown to the model; longer notes still get tagged from
 /// their opening, and the prompt stays a predictable size.
@@ -35,6 +35,49 @@ pub fn build_tag_prompt(existing: &[String], items: &[TagItem]) -> String {
         prompt.push_str(&format!("{}. {}\n", index + 1, preview));
     }
     prompt
+}
+
+/// Prompt for a captionless photo: ask for one short content tag, listing the
+/// user's existing tags so the vision model can reuse one.
+pub fn build_vision_prompt(existing: &[String]) -> String {
+    let mut prompt = String::from(
+        "Look at this photo and assign one short tag name (1-3 words, no punctuation) \
+         describing what it shows. Prefer an existing tag when it fits. \
+         Reply with only the tag name.\n\n",
+    );
+    prompt.push_str("Existing tags: ");
+    if existing.is_empty() {
+        prompt.push_str("(none)\n");
+    } else {
+        prompt.push_str(&existing.join(", "));
+        prompt.push('\n');
+    }
+    prompt
+}
+
+/// Decode a vision tag reply: a bare tag name (optionally quoted or in a
+/// markdown fence), or a JSON array holding exactly one name.
+pub fn parse_vision_tag(raw: &str) -> Result<String, LlmError> {
+    if raw.contains('[')
+        && let Ok(names) = parse_tag_names(raw, 1)
+        && let Some(name) = names.first().and_then(|name| clean_tag_name(name))
+    {
+        return Ok(name);
+    }
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("```"))
+        .unwrap_or("");
+    let stripped = line
+        .trim_matches(|character| matches!(character, '`' | '"' | '\'' | '*' | ' '))
+        .trim();
+    let tag = stripped
+        .strip_prefix("Tag:")
+        .or_else(|| stripped.strip_prefix("tag:"))
+        .unwrap_or(stripped);
+    clean_tag_name(tag)
+        .ok_or_else(|| LlmError::InvalidResponse("no tag name in vision reply".into()))
 }
 
 /// Decode the model's reply: a JSON array of tag names, tolerating a fenced

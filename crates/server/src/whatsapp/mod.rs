@@ -336,7 +336,14 @@ async fn drain_into_notes(
         .collect();
     let chats_imported = batches.len();
 
-    let written = store::write_messages(&state.pool, user_id, category_id, &batches).await?;
+    let written = store::write_messages(
+        &state.pool,
+        state.tagger.as_ref(),
+        user_id,
+        category_id,
+        &batches,
+    )
+    .await?;
     session.drain();
     store::set_status(&state.pool, connector_id, "connected", None).await?;
 

@@ -190,17 +190,6 @@ pub fn dedupe_key(item: &PickedItem) -> String {
     format!("photo:item:{}", item.id)
 }
 
-/// Source tag every imported photo lands under, case-exact.
-pub const SOURCE_TAG: &str = "google-photos";
-
-/// Tag hint: always the source tag.
-///
-/// Captions and capture times stay in the note body; they never become
-/// grouping tags for an import.
-pub fn tag_hint(_item: &PickedItem) -> &'static str {
-    SOURCE_TAG
-}
-
 /// Note body: the caption, or a plain description, plus where it came from.
 pub fn note_body(item: &PickedItem) -> String {
     let at = item
@@ -214,7 +203,8 @@ pub fn note_body(item: &PickedItem) -> String {
     }
 }
 
-fn caption(item: &PickedItem) -> Option<&str> {
+/// The caption as content, trimmed; blank captions count as no caption.
+pub fn caption(item: &PickedItem) -> Option<&str> {
     item.caption
         .as_deref()
         .map(str::trim)
@@ -244,14 +234,14 @@ mod tests {
     }
 
     #[test]
-    fn every_photo_uses_the_source_tag_never_its_caption() {
+    fn caption_is_content_and_blank_counts_as_none() {
         assert_eq!(
-            tag_hint(&item(Some("Lisbon tram"), Some(14))),
-            "google-photos"
+            caption(&item(Some("Lisbon tram"), Some(14))),
+            Some("Lisbon tram")
         );
-        assert_eq!(tag_hint(&item(Some("   "), Some(14))), "google-photos");
-        assert_eq!(tag_hint(&item(None, Some(7))), "google-photos");
-        assert_eq!(tag_hint(&item(None, None)), "google-photos");
+        assert_eq!(caption(&item(Some("   "), Some(14))), None);
+        assert_eq!(caption(&item(None, Some(7))), None);
+        assert_eq!(caption(&item(None, None)), None);
     }
 
     #[test]
