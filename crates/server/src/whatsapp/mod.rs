@@ -7,31 +7,38 @@
 
 pub mod bridge;
 pub mod history;
+pub mod identity;
+pub mod import_job;
 pub mod live;
 pub mod qr;
+pub mod rosters;
 pub mod store;
 
 use std::collections::HashMap;
 
 use axum::extract::State;
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use strands_api_types::{
-    WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppChat, WhatsAppImportReport,
-    WhatsAppLinkState, WhatsAppPairRequest, WhatsAppStatus,
+    ImportJobAccepted, WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist,
+    WhatsAppChatIdentity, WhatsAppEnrichment, WhatsAppImportReport, WhatsAppLinkState,
+    WhatsAppMembers, WhatsAppMembersRequest, WhatsAppMembersState, WhatsAppPairRequest,
+    WhatsAppStatus,
 };
 use strands_core::UserId;
 use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::auth::CurrentUser;
+use crate::connectors::jobs;
 use crate::error::AppError;
 use bridge::{
     AllowList, BufferedMessage, ChatSummary, Jid, LinkState, WhatsAppError, WhatsAppSession, select,
 };
-use store::{SessionCipher, StoredChat};
+use identity::{AliasMapping, DirectoryChat};
+use store::{AliasSource, SessionCipher, StoredChat};
 
 /// Mount the link under the versioned API.
 pub fn routes() -> Router<AppState> {
@@ -44,6 +51,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/whatsapp/sync", post(sync_now))
         .route("/api/v1/whatsapp/disconnect", post(disconnect))
         .route("/api/v1/whatsapp/chats", post(add_chat))
+        .route("/api/v1/whatsapp/chats/members", post(chat_members))
 }
 
 async fn status(
@@ -146,6 +154,9 @@ async fn pair(
                 other => other.into(),
             })?;
     }
+    if let Some(session) = state.whatsapp.session(user.id) {
+        save_chats_and_refresh(&state, user.id, &session).await?;
+    }
     Ok(Json(build_status(&state, user.id).await?))
 }
 
@@ -187,15 +198,53 @@ async fn set_allowlist(
     Ok(Json(build_status(&state, user.id).await?))
 }
 
-/// Import the allowlisted backlog.
+/// Enqueue the allowlisted backlog as an async import job.
 async fn import(
     State(state): State<AppState>,
     user: CurrentUser,
-) -> Result<Json<WhatsAppImportReport>, AppError> {
-    let session = linked_session(&state, user.id)?;
+) -> Result<(StatusCode, Json<ImportJobAccepted>), AppError> {
     let row = store::connector(&state.pool, user.id).await?;
-    let report = drain_into_notes(&state, user.id, row.id, &row.allowlist, &session).await?;
-    Ok(Json(report))
+    if row.allowlist.is_empty() {
+        return Err(AppError::BadRequest(
+            "Pick at least one chat before importing".to_owned(),
+        ));
+    }
+    let session = state.whatsapp.session(user.id);
+    let live = session
+        .as_ref()
+        .map(|session| session.chats())
+        .unwrap_or_default();
+    let buffered = session
+        .as_ref()
+        .map(|session| session.peek())
+        .unwrap_or_default();
+    let identities =
+        directory_identities(&state.pool, user.id, &row, &live, &buffered, true).await?;
+    let item_keys: Vec<String> = identities
+        .into_iter()
+        .filter(|chat| chat.allowed)
+        .map(|chat| chat.id)
+        .collect();
+    if item_keys.is_empty() {
+        return Err(AppError::BadRequest(
+            "Pick at least one chat before importing".to_owned(),
+        ));
+    }
+    let (job_id, created) = jobs::enqueue_or_join(
+        &state.pool,
+        user.id,
+        store::CONNECTOR_KIND,
+        None,
+        &item_keys,
+    )
+    .await?;
+    if created {
+        let state = state.clone();
+        tokio::spawn(async move {
+            import_job::run(state, job_id, user.id, item_keys).await;
+        });
+    }
+    Ok((StatusCode::ACCEPTED, Json(ImportJobAccepted { job_id })))
 }
 
 /// Ask the phone for anything new, then import it.
@@ -211,6 +260,7 @@ async fn sync_now(
         return Err(error.into());
     }
     store::save_chats(&state.pool, user.id, &session.chats()).await?;
+    save_chats_and_refresh(&state, user.id, &session).await?;
     let report = drain_into_notes(&state, user.id, row.id, &row.allowlist, &session).await?;
     Ok(Json(report))
 }
@@ -257,6 +307,106 @@ async fn add_chat(
     )
     .await?;
     Ok(Json(build_status(&state, user.id).await?))
+}
+
+/// Return a group's on-demand roster, served from the 24-hour cache when fresh
+/// and otherwise fetched once per group through the linked session.
+async fn chat_members(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Json(body): Json<WhatsAppMembersRequest>,
+) -> Result<Json<WhatsAppMembers>, AppError> {
+    let jid = Jid::parse(body.jid.trim())
+        .map_err(|error| AppError::BadRequest(format!("not a WhatsApp group JID: {error}")))?;
+    if !jid.is_group() {
+        return Err(AppError::BadRequest(
+            "not a WhatsApp group JID: expected a ...@g.us JID".to_owned(),
+        ));
+    }
+    if let Some(cached) = cached_members(&state, user.id, &jid).await? {
+        return Ok(Json(cached));
+    }
+    let session = state
+        .whatsapp
+        .session(user.id)
+        .ok_or_else(no_linked_session)?;
+    if !session.state().is_linked() {
+        return Err(no_linked_session());
+    }
+    let _flight = state.whatsapp_rosters.lock(user.id, &jid).await;
+    if let Some(cached) = cached_members(&state, user.id, &jid).await? {
+        return Ok(Json(cached));
+    }
+    match session.group_members(jid.clone()).await {
+        Ok(raw) => {
+            let mut members = Vec::with_capacity(raw.len());
+            let mut hints = Vec::new();
+            for raw_member in raw {
+                if let Some(converted) = rosters::convert_member(raw_member) {
+                    if let Some(hint) = converted.alias_hint {
+                        hints.push(hint);
+                    }
+                    members.push(converted.member);
+                }
+            }
+            for (lid_jid, pn_jid) in hints {
+                store::upsert_alias(
+                    &state.pool,
+                    user.id,
+                    &lid_jid,
+                    &pn_jid,
+                    AliasSource::GroupRoster,
+                )
+                .await?;
+            }
+            let fetched_at = store::save_roster(&state.pool, user.id, &jid, &members).await?;
+            Ok(Json(WhatsAppMembers {
+                state: WhatsAppMembersState::Ready,
+                count: Some(members.len()),
+                fetched_at: Some(fetched_at),
+                error: None,
+                members,
+            }))
+        }
+        Err(WhatsAppError::NotLinked) => Err(no_linked_session()),
+        Err(error) => {
+            if matches!(error, WhatsAppError::NotConfigured) {
+                return Err(no_linked_session());
+            }
+            Ok(Json(WhatsAppMembers {
+                state: WhatsAppMembersState::Error,
+                count: None,
+                fetched_at: None,
+                error: Some("could not load group members from WhatsApp".to_owned()),
+                members: Vec::new(),
+            }))
+        }
+    }
+}
+
+fn no_linked_session() -> AppError {
+    AppError::Unavailable("no WhatsApp link is open: pair a phone first".to_owned())
+}
+
+/// The cached roster, only when its `roster_fetched_at` is inside the TTL.
+async fn cached_members(
+    state: &AppState,
+    user_id: Uuid,
+    jid: &Jid,
+) -> Result<Option<WhatsAppMembers>, AppError> {
+    let Some(entry) = store::roster(&state.pool, user_id, jid).await? else {
+        return Ok(None);
+    };
+    if !rosters::roster_is_fresh(entry.fetched_at) {
+        return Ok(None);
+    }
+    Ok(Some(WhatsAppMembers {
+        state: WhatsAppMembersState::Ready,
+        count: Some(entry.members.len()),
+        fetched_at: entry.fetched_at,
+        error: None,
+        members: entry.members,
+    }))
 }
 
 /// Parse a phone number or a full JID into a direct-chat [`Jid`].
@@ -310,6 +460,7 @@ async fn drain_into_notes(
             chats_imported: 0,
             chats_skipped: bridge::report_skipped(&selection, allowlist_empty),
             media_skipped: 0,
+            tag_fallback: 0,
             allowlist_empty,
         });
     }
@@ -344,7 +495,15 @@ async fn drain_into_notes(
         &batches,
     )
     .await?;
-    session.drain();
+    let written_keys: Vec<(Jid, String)> = batches
+        .iter()
+        .flat_map(|(_, messages)| {
+            messages
+                .iter()
+                .map(|message| (message.jid.clone(), message.message_id.clone()))
+        })
+        .collect();
+    session.consume(&written_keys);
     store::set_status(&state.pool, connector_id, "connected", None).await?;
 
     Ok(WhatsAppImportReport {
@@ -352,6 +511,7 @@ async fn drain_into_notes(
         chats_imported,
         chats_skipped,
         media_skipped: written.media_skipped,
+        tag_fallback: written.tag_fallback,
         allowlist_empty,
     })
 }
@@ -389,6 +549,33 @@ async fn reopen_parked(
     Ok(Some(session))
 }
 
+fn start_refresher(
+    state: &AppState,
+    user_id: Uuid,
+    session: &std::sync::Arc<dyn WhatsAppSession>,
+) -> bool {
+    state
+        .whatsapp_refresher
+        .trigger(state.pool.clone(), user_id, std::sync::Arc::clone(session))
+}
+
+/// Persist live chat changes before starting the bounded directory refresher.
+async fn save_chats_and_refresh(
+    state: &AppState,
+    user_id: Uuid,
+    session: &std::sync::Arc<dyn WhatsAppSession>,
+) -> Result<(), AppError> {
+    let live = session.chats();
+    if !live.is_empty() {
+        let stored = store::chats(&state.pool, user_id).await?;
+        if !chats_match(&live, &stored) {
+            store::save_chats(&state.pool, user_id, &live).await?;
+        }
+    }
+    start_refresher(state, user_id, session);
+    Ok(())
+}
+
 async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus, AppError> {
     let row = store::connector(&state.pool, user_id).await?;
     let mut session = state.whatsapp.session(user_id);
@@ -417,57 +604,65 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
     let stored = store::chats(&state.pool, user_id).await?;
     // Memory is the only complete copy after a history push: persist it here
     // so a restart (which empties the in-memory map) does not lose the list.
+    let mut should_refresh = false;
     if !live.is_empty() && !chats_match(&live, &stored) {
         store::save_chats(&state.pool, user_id, &live).await?;
+        should_refresh = true;
     }
+    let directory: Vec<DirectoryChat> = if live.is_empty() {
+        stored
+            .iter()
+            .map(|chat| DirectoryChat {
+                jid: chat.jid.clone(),
+                display_name: chat.display_name.clone(),
+                is_group: chat.is_group,
+                allowed: row.allowlist.permits(&chat.jid),
+            })
+            .collect()
+    } else {
+        live.iter()
+            .map(|chat| DirectoryChat {
+                jid: chat.jid.clone(),
+                display_name: chat.display_name.clone(),
+                is_group: chat.is_group,
+                allowed: row.allowlist.permits(&chat.jid),
+            })
+            .collect()
+    };
+    let stored_aliases = store::aliases(&state.pool, user_id).await?;
+    let aliases: Vec<AliasMapping> = stored_aliases
+        .into_iter()
+        .map(|alias| AliasMapping {
+            lid_allowed: row.allowlist.permits(&alias.lid_jid),
+            pn_allowed: row.allowlist.permits(&alias.pn_jid),
+            lid_jid: alias.lid_jid,
+            pn_jid: alias.pn_jid,
+        })
+        .collect();
+    let rosters = store::rosters(&state.pool, user_id).await?;
+    let mut chats: Vec<WhatsAppChatIdentity> =
+        identity::merge_identities(&directory, &aliases, &rosters);
+
     // Per-chat backlog size, so the client can show what is waiting without
     // pulling the messages themselves.
     let buffered = session
         .as_ref()
         .map(|session| session.peek())
         .unwrap_or_default();
-    let waiting = |jid: &Jid| {
-        buffered
+    for chat in &mut chats {
+        let waiting = buffered
             .iter()
-            .filter(|message| &message.jid == jid)
-            .count()
-    };
-    // Honest member count: 2 for a 1:1 chat, distinct observed senders for a
-    // group (never a fetched roster — the bridge does not have one).
-    let members = |jid: &Jid, is_group: bool| {
-        bridge::member_count(
-            is_group,
-            buffered
-                .iter()
-                .filter(|message| &message.jid == jid)
-                .filter_map(|message| message.sender.as_deref()),
-        )
-    };
-    let chats: Vec<WhatsAppChat> = if live.is_empty() {
-        stored
-            .iter()
-            .map(|chat| WhatsAppChat {
-                jid: chat.jid.to_string(),
-                display_name: chat.display_name.clone(),
-                is_group: chat.is_group,
-                allowed: row.allowlist.permits(&chat.jid),
-                buffered_messages: waiting(&chat.jid),
-                member_count: members(&chat.jid, chat.is_group),
+            .filter(|message| {
+                chat.aliases
+                    .iter()
+                    .any(|alias| alias == message.jid.as_str())
             })
-            .collect()
-    } else {
-        live.iter()
-            .map(|chat| WhatsAppChat {
-                jid: chat.jid.to_string(),
-                display_name: chat.display_name.clone(),
-                is_group: chat.is_group,
-                allowed: row.allowlist.permits(&chat.jid),
-                buffered_messages: waiting(&chat.jid),
-                member_count: members(&chat.jid, chat.is_group),
-            })
-            .collect()
-    };
-
+            .count();
+        chat.buffered_messages = waiting;
+    }
+    let imported = store::imported_messages(&state.pool, user_id).await?;
+    identity::apply_message_counts(&mut chats, &imported, &buffered);
+    let pending = identity::pending_resolution(&directory, &aliases);
     let mut last_error = row.last_error.clone();
     // A stored "connected" with no live session means the process that held the
     // device link is gone: a restart drops the in-memory transport, and the
@@ -485,6 +680,7 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
     if state_snapshot.is_linked() && (row.status != "connected" || row.last_error.is_some()) {
         store::set_status(&state.pool, row.id, "connected", None).await?;
         last_error = None;
+        should_refresh = true;
     }
 
     // A live session that died on its own is a failure, not a user action: the
@@ -501,6 +697,13 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
     if let Some(refusal) = session.as_ref().and_then(|session| session.pair_refusal()) {
         last_error = Some(refusal);
     }
+    if should_refresh && let Some(session) = session.as_ref() {
+        start_refresher(state, user_id, session);
+    }
+    let enrichment = WhatsAppEnrichment {
+        pending,
+        running: state.whatsapp_refresher.is_running(user_id),
+    };
 
     Ok(WhatsAppStatus {
         state: link_state(state_snapshot),
@@ -509,7 +712,77 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
         chats,
         last_sync_at: row.last_sync_at,
         last_error,
+        enrichment,
     })
+}
+
+/// Merge every chat this account knows about: stored snapshot, live session,
+/// buffered messages and (when enqueuing) allowlist entries. Alias rows and
+/// cached rosters fold LID/PN pairs into one identity.
+async fn directory_identities(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    row: &store::ConnectorRow,
+    live: &[ChatSummary],
+    buffered: &[BufferedMessage],
+    include_allowlist: bool,
+) -> Result<Vec<WhatsAppChatIdentity>, AppError> {
+    let mut by_jid: HashMap<Jid, DirectoryChat> = HashMap::new();
+    for chat in store::chats(pool, user_id).await? {
+        by_jid.insert(
+            chat.jid.clone(),
+            DirectoryChat {
+                allowed: row.allowlist.permits(&chat.jid),
+                jid: chat.jid,
+                display_name: chat.display_name,
+                is_group: chat.is_group,
+            },
+        );
+    }
+    for chat in live {
+        by_jid.insert(
+            chat.jid.clone(),
+            DirectoryChat {
+                allowed: row.allowlist.permits(&chat.jid),
+                jid: chat.jid.clone(),
+                display_name: chat.display_name.clone(),
+                is_group: chat.is_group,
+            },
+        );
+    }
+    for message in buffered {
+        by_jid
+            .entry(message.jid.clone())
+            .or_insert_with(|| DirectoryChat {
+                allowed: row.allowlist.permits(&message.jid),
+                is_group: message.jid.is_group(),
+                jid: message.jid.clone(),
+                display_name: None,
+            });
+    }
+    if include_allowlist {
+        for jid in row.allowlist.jids() {
+            by_jid.entry(jid.clone()).or_insert_with(|| DirectoryChat {
+                allowed: true,
+                is_group: jid.is_group(),
+                jid,
+                display_name: None,
+            });
+        }
+    }
+    let directory: Vec<DirectoryChat> = by_jid.into_values().collect();
+    let stored_aliases = store::aliases(pool, user_id).await?;
+    let aliases: Vec<AliasMapping> = stored_aliases
+        .into_iter()
+        .map(|alias| AliasMapping {
+            lid_allowed: row.allowlist.permits(&alias.lid_jid),
+            pn_allowed: row.allowlist.permits(&alias.pn_jid),
+            lid_jid: alias.lid_jid,
+            pn_jid: alias.pn_jid,
+        })
+        .collect();
+    let rosters = store::rosters(pool, user_id).await?;
+    Ok(identity::merge_identities(&directory, &aliases, &rosters))
 }
 
 fn link_state(state: LinkState) -> WhatsAppLinkState {

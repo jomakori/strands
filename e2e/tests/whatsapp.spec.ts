@@ -27,22 +27,45 @@ const WHATSAPP_ROW = {
   error: null,
 };
 
+const ID_DIRECT = "pn:15551230001";
+const ID_GROUP = "jid:120363000000000001@g.us";
+
 const CHATS = [
   {
-    jid: "15551230001@s.whatsapp.net",
+    id: ID_DIRECT,
     display_name: "Sam",
     is_group: false,
+    phone_numbers: ["15551230001"],
+    aliases: ["15551230001@s.whatsapp.net"],
     allowed: true,
+    identity_state: "resolved",
     buffered_messages: 3,
-    member_count: 2,
+    messages: { imported: 0, pending: 0, total: 0 },
+    members: {
+      state: "not_applicable",
+      count: null,
+      fetched_at: null,
+      error: null,
+      members: [],
+    },
   },
   {
-    jid: "120363000000000001@g.us",
+    id: ID_GROUP,
     display_name: "Studio",
     is_group: true,
+    phone_numbers: [],
+    aliases: ["120363000000000001@g.us"],
     allowed: false,
+    identity_state: "standalone",
     buffered_messages: 0,
-    member_count: 2,
+    messages: { imported: 0, pending: 0, total: 0 },
+    members: {
+      state: "unknown",
+      count: null,
+      fetched_at: null,
+      error: null,
+      members: [],
+    },
   },
 ];
 
@@ -53,6 +76,7 @@ const LINKED = {
   chats: CHATS,
   last_sync_at: "2026-11-19T18:04:00Z",
   last_error: null,
+  enrichment: { pending: 0, running: false },
 };
 
 const FAILED = {

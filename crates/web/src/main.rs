@@ -26,6 +26,7 @@ mod settings;
 mod signin;
 mod state;
 mod view;
+mod whatsapp_import_job;
 mod whatsapp_pick;
 
 use dioxus::prelude::*;
@@ -103,7 +104,7 @@ fn App() -> Element {
                     _ => rsx! { signin::SignIn { next: path.clone() } },
                 }
             }
-            Session::SignedIn(_) => rsx! { Router::<Route> {} },
+            Session::SignedIn(_) => rsx! { whatsapp_import_job::WhatsAppImportHost {} },
         }}
     }
 }

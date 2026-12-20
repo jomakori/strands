@@ -36,6 +36,8 @@ use crate::summary::Summarizer;
 use crate::summary::handlers::routes as summary_routes;
 use crate::tagging::{Tagger, UnconfiguredTagger};
 use crate::whatsapp::bridge::{Registry as WhatsAppRegistry, UnconfiguredFactory};
+use crate::whatsapp::identity::DirectoryRefresher;
+use crate::whatsapp::rosters::RosterFlights;
 use crate::whatsapp::routes as whatsapp_routes;
 use crate::whatsapp::store::SessionCipher;
 use strands_connector_photos::{PickerApi, UnconfiguredPicker};
@@ -85,6 +87,10 @@ pub struct AppState {
     pub whatsapp: Arc<WhatsAppRegistry>,
     /// Key for `connector_secrets`; `None` until `with_whatsapp` installs one.
     pub whatsapp_cipher: Option<Arc<SessionCipher>>,
+    /// Per-user single-flight LID→PN directory refresher.
+    pub whatsapp_refresher: Arc<DirectoryRefresher>,
+    /// Per-user, per-group single-flight gates for on-demand roster fetches.
+    pub whatsapp_rosters: Arc<RosterFlights>,
     /// The wasm bundle, when this process has one to serve. `None` in a dev
     /// run with no `dx build`, and in the router tests, which exercise the API
     /// surface only (ticket T20a).
@@ -117,6 +123,8 @@ impl AppState {
             secrets: None,
             whatsapp: Arc::new(WhatsAppRegistry::new(Arc::new(UnconfiguredFactory))),
             whatsapp_cipher: None,
+            whatsapp_refresher: Arc::new(DirectoryRefresher::new()),
+            whatsapp_rosters: Arc::new(RosterFlights::new()),
             assets: None,
             photos_oauth: None,
         }

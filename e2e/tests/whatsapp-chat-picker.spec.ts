@@ -11,43 +11,146 @@ import { awaitSplashGone } from "../support/splash";
 const JID_DIRECT = "15550001111@s.whatsapp.net";
 const JID_GROUP = "120363000000000001@g.us";
 const JID_ADDED = "15550009999@s.whatsapp.net";
+const ID_DIRECT = "pn:15550001111";
+const ID_GROUP = `jid:${JID_GROUP}`;
+const ID_ADDED = "pn:15550009999";
+const JID_MERGED_PN = "15551234567@s.whatsapp.net";
+const JID_MERGED_LID = "12345@lid";
+const ID_MERGED = "pn:15551234567";
+const JID_UNMAPPED_LID = "77777@lid";
+const ID_UNMAPPED = `jid:${JID_UNMAPPED_LID}`;
 
 type Chat = {
-  jid: string;
+  id: string;
   display_name: string | null;
   is_group: boolean;
+  phone_numbers: string[];
+  aliases: string[];
   allowed: boolean;
+  identity_state: "resolved" | "unmapped" | "standalone";
   buffered_messages: number;
-  member_count: number;
+  messages: { imported: number; pending: number; total: number };
+  members: {
+    state: "unknown" | "loading" | "ready" | "error" | "not_applicable";
+    count: number | null;
+    fetched_at: string | null;
+    error: string | null;
+    members: unknown[];
+  };
+};
+
+type Member = {
+  jid: string;
+  display_name: string | null;
+  phone_number: string | null;
+  is_admin: boolean;
+  alias_jids: string[];
+};
+
+type Roster = {
+  state: "unknown" | "loading" | "ready" | "error" | "not_applicable";
+  count: number | null;
+  fetched_at: string | null;
+  error: string | null;
+  members: Member[];
 };
 
 const chats: Chat[] = [
   {
-    jid: JID_DIRECT,
+    id: ID_DIRECT,
     display_name: "Sam Okonkwo",
     is_group: false,
+    phone_numbers: ["15550001111"],
+    aliases: [JID_DIRECT],
     allowed: true,
+    identity_state: "resolved",
     buffered_messages: 12,
-    member_count: 0,
+    messages: { imported: 0, pending: 0, total: 0 },
+    members: {
+      state: "not_applicable",
+      count: null,
+      fetched_at: null,
+      error: null,
+      members: [],
+    },
   },
   {
-    jid: JID_GROUP,
+    id: ID_GROUP,
     display_name: "Lagos trip",
     is_group: true,
+    phone_numbers: [],
+    aliases: [JID_GROUP],
     allowed: false,
+    identity_state: "standalone",
     buffered_messages: 3,
-    member_count: 8,
+    messages: { imported: 0, pending: 0, total: 0 },
+    members: {
+      state: "unknown",
+      count: null,
+      fetched_at: null,
+      error: null,
+      members: [],
+    },
   },
 ];
 
-function status(rows: Chat[]) {
+function mergedIdentity(): Chat {
+  return {
+    id: ID_MERGED,
+    display_name: "Joel Makori",
+    is_group: false,
+    phone_numbers: ["15551234567"],
+    aliases: [JID_MERGED_PN, JID_MERGED_LID],
+    allowed: false,
+    identity_state: "resolved",
+    buffered_messages: 0,
+    messages: { imported: 0, pending: 0, total: 0 },
+    members: {
+      state: "not_applicable",
+      count: null,
+      fetched_at: null,
+      error: null,
+      members: [],
+    },
+  };
+}
+
+function unmappedIdentity(): Chat {
+  return {
+    id: ID_UNMAPPED,
+    display_name: "Visitor",
+    is_group: false,
+    phone_numbers: [],
+    aliases: [JID_UNMAPPED_LID],
+    allowed: false,
+    identity_state: "unmapped",
+    buffered_messages: 0,
+    messages: { imported: 0, pending: 0, total: 0 },
+    members: {
+      state: "not_applicable",
+      count: null,
+      fetched_at: null,
+      error: null,
+      members: [],
+    },
+  };
+}
+
+function status(rows: Chat[], allowedJids?: Iterable<string>) {
+  const allowlist = new Set(
+    allowedJids ?? rows.filter((row) => row.allowed).flatMap((row) => row.aliases),
+  );
   return {
     state: { state: "linked" },
     disclosure: "Messages stay on your machine.",
-    allowlist: rows.filter((row) => row.allowed).map((row) => row.jid),
-    chats: rows,
+    allowlist: [...allowlist],
+    chats: rows.map((row) => ({
+      ...row,
+      allowed: row.aliases.length > 0 && row.aliases.every((alias) => allowlist.has(alias)),
+    })),
     last_sync_at: "2026-11-15T12:00:00Z",
     last_error: null,
+    enrichment: { pending: 0, running: false },
   };
 }
 
@@ -63,9 +166,20 @@ function json(route: Route, body: unknown, statusCode = 200) {
 // receives so a spec can assert on both requests rather than only on the receipt.
 async function stubApi(
   page: Page,
-  options: { rows?: () => Chat[]; onImport?: (seen: string[]) => void } = {},
+  options: {
+    rows?: () => Chat[];
+    allowlist?: string[];
+    members?: (jid: string) => Roster;
+    onImport?: (seen: string[]) => void;
+    sync?: { status: number; body: unknown };
+  } = {},
 ) {
   const rows = options.rows ?? (() => chats);
+  const addedRows: Chat[] = [];
+  const currentRows = () => [...rows(), ...addedRows];
+  const allowlist = new Set<string>(
+    options.allowlist ?? rows().filter((row) => row.allowed).flatMap((row) => row.aliases),
+  );
   const seen: string[] = [];
 
   await page.route("**/api/v1/**", async (route) => {
@@ -77,52 +191,78 @@ async function stubApi(
     if (path.endsWith("/tags") && request.method() === "GET") return json(route, []);
 
     if (path.endsWith("/whatsapp") && request.method() === "GET") {
-      return json(route, status(rows()));
+      return json(route, status(currentRows(), allowlist));
+    }
+
+    if (path.endsWith("/whatsapp/chats/members") && request.method() === "POST") {
+      const body = request.postDataJSON() as { jid: string };
+      seen.push(`members ${body.jid}`);
+      const roster = options.members?.(body.jid) ?? {
+        state: "unknown",
+        count: null,
+        fetched_at: null,
+        error: null,
+        members: [],
+      };
+      return json(route, roster);
     }
 
     if (path.endsWith("/whatsapp/chats") && request.method() === "POST") {
       const body = request.postDataJSON() as { number: string; display_name: string | null };
       seen.push(`chats ${body.number}`);
-      return json(route, status([...rows(), {
-        jid: JID_ADDED,
+      const added: Chat = {
+        id: ID_ADDED,
         display_name: body.number,
         is_group: false,
+        phone_numbers: ["15550009999"],
+        aliases: [JID_ADDED],
         allowed: true,
+        identity_state: "resolved",
         buffered_messages: 0,
-        member_count: 0,
-      }]));
+        messages: { imported: 0, pending: 0, total: 0 },
+        members: {
+          state: "not_applicable",
+          count: null,
+          fetched_at: null,
+          error: null,
+          members: [],
+        },
+      };
+      addedRows.push(added);
+      for (const alias of added.aliases) allowlist.add(alias);
+      return json(route, status(currentRows(), allowlist));
     }
 
     if (path.endsWith("/whatsapp/allowlist") && request.method() === "PUT") {
       const body = request.postDataJSON() as { jids: string[] };
       seen.push(`allowlist ${[...body.jids].sort().join(",")}`);
-      return json(route, status(rows()));
+      allowlist.clear();
+      for (const jid of body.jids) allowlist.add(jid);
+      return json(route, status(currentRows(), allowlist));
+    }
+
+    if (path.endsWith("/whatsapp/sync") && request.method() === "POST") {
+      seen.push("sync");
+      if (options.sync) return json(route, options.sync.body, options.sync.status);
+      return json(route, {
+        chats_imported: 0,
+        chats_skipped: 0,
+        notes_created: 0,
+        media_skipped: 0,
+        allowlist_empty: false,
+      });
     }
 
     if (path.endsWith("/whatsapp/import") && request.method() === "POST") {
       seen.push("import");
       options.onImport?.(seen);
-      return json(route, {
-        chats_imported: body_count(seen),
-        chats_skipped: 0,
-        notes_created: 21,
-        media_skipped: 1,
-        allowlist_empty: false,
-      });
+      return json(route, { job_id: "00000000-0000-4000-8000-000000000001" }, 202);
     }
 
     return route.fulfill({ status: 404, body: "unexpected request" });
   });
 
   return seen;
-}
-
-// The receipt counts what the allowlist PUT carried, so a wrong pick set is visible there too.
-function body_count(seen: string[]): number {
-  const put = seen.find((entry) => entry.startsWith("allowlist "));
-  if (!put) return 0;
-  const jids = put.slice("allowlist ".length);
-  return jids.length === 0 ? 0 : jids.split(",").length;
 }
 
 async function openPicker(page: Page) {
@@ -149,10 +289,35 @@ test.describe("whatsapp conversation picker", () => {
 
     await page.locator('[data-testid="wa-chat-import"]').click();
     await expect(page.locator('[data-testid="wa-import-result"]')).toBeVisible();
-    await expect(page.locator('[data-testid="wa-import-result"]')).toContainText("Imported 2");
+    await expect(page.locator('[data-testid="wa-import-result"]')).toContainText("Import started");
+    await expect(page.locator('[data-testid="wa-import-result"] [data-job-id]')).toHaveAttribute(
+      "data-job-id",
+      "00000000-0000-4000-8000-000000000001",
+    );
 
     // Allowlist first, import second: the server refuses an import with nothing picked.
     expect(seen).toEqual([`allowlist ${[JID_DIRECT, JID_GROUP].sort().join(",")}`, "import"]);
+  });
+
+  test("rows count distinct messages and note pending work", async ({ page }) => {
+    const counted = chats.map((row) =>
+      row.id === ID_DIRECT
+        ? { ...row, messages: { imported: 4, pending: 2, total: 6 } }
+        : { ...row, messages: { imported: 7, pending: 0, total: 7 } },
+    );
+    await stubApi(page, { rows: () => counted });
+    await openPicker(page);
+
+    const direct = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_DIRECT}"]`);
+    const directCount = direct.locator('[data-testid="wa-chat-messages"]');
+    await expect(directCount).toHaveText("6 messages · 2 pending");
+    await expect(directCount).toHaveAttribute("title", "4 imported");
+    await expect(direct).not.toContainText("members");
+
+    const group = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_GROUP}"]`);
+    const groupCount = group.locator('[data-testid="wa-chat-messages"]');
+    await expect(groupCount).toHaveText("7 messages");
+    await expect(groupCount).toHaveAttribute("title", "7 imported");
   });
 
   test("search narrows the rows and select-all only takes what is visible", async ({ page }) => {
@@ -166,7 +331,7 @@ test.describe("whatsapp conversation picker", () => {
     // Case-insensitive, client-side: no request leaves the page for a keystroke.
     await page.locator('[data-testid="wa-chat-search"]').fill("lagos");
     await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveCount(1);
-    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveAttribute("data-jid", JID_GROUP);
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveAttribute("data-identity-id", ID_GROUP);
     await expect(page.locator('[data-testid="wa-chat-group-badge"]')).toBeVisible();
 
     await page.locator('[data-testid="wa-chat-select-all"]').click();
@@ -192,6 +357,101 @@ test.describe("whatsapp conversation picker", () => {
     await expect(page.locator('[data-testid="wa-chat-import"]')).toHaveText("Import 1 conversation");
   });
 
+  test("renders one row per identity with numbers, Name ID and an honest unmapped row", async ({ page }) => {
+    const rows = [mergedIdentity(), unmappedIdentity()];
+    await stubApi(page, { rows: () => rows, allowlist: [] });
+    await openPicker(page);
+
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveCount(rows.length);
+    const merged = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_MERGED}"]`);
+    await expect(merged).toContainText("Joel Makori");
+    await expect(merged.locator('[data-testid="wa-chat-phones"]')).toHaveText("+1 555 123 4567");
+    await expect(merged.locator('[data-testid="wa-chat-name-id"]')).toHaveText("Name ID · 12345");
+
+    const unmapped = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_UNMAPPED}"]`);
+    await expect(unmapped).toContainText("Visitor");
+    await expect(unmapped.locator('[data-testid="wa-chat-phones"]')).toHaveText("Number unknown");
+    await expect(unmapped.locator('[data-testid="wa-chat-name-id"]')).toHaveText("Name ID · 77777");
+    await expect(page.locator('[data-testid="wa-chat-row"][data-identity-id="pn:77777"]')).toHaveCount(0);
+
+    const search = page.locator('[data-testid="wa-chat-search"]');
+    await search.fill("1555");
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveCount(1);
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveAttribute("data-identity-id", ID_MERGED);
+
+    await search.fill("12345");
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveCount(1);
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveAttribute("data-identity-id", ID_MERGED);
+
+    await search.fill("77777");
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveCount(1);
+    await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveAttribute("data-identity-id", ID_UNMAPPED);
+  });
+
+  test("ticking an identity writes every alias and unticking removes them", async ({ page }) => {
+    const seen = await stubApi(page, { rows: () => [mergedIdentity()], allowlist: [] });
+    await openPicker(page);
+
+    const row = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_MERGED}"]`);
+    await expect(row).toHaveAttribute("aria-checked", "false");
+
+    const tickResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/whatsapp/allowlist") && response.request().method() === "PUT",
+    );
+    await row.click();
+    const tick = await tickResponse;
+    expect((tick.request().postDataJSON() as { jids: string[] }).jids.sort()).toEqual(
+      [JID_MERGED_PN, JID_MERGED_LID].sort(),
+    );
+    const tickStatus = (await tick.json()) as ReturnType<typeof status>;
+    expect(tickStatus.chats.find((chat) => chat.id === ID_MERGED)?.allowed).toBe(true);
+    await expect(row).toHaveAttribute("aria-checked", "true");
+
+    const untickResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/whatsapp/allowlist") && response.request().method() === "PUT",
+    );
+    await row.click();
+    const untick = await untickResponse;
+    expect((untick.request().postDataJSON() as { jids: string[] }).jids).toEqual([]);
+    const untickStatus = (await untick.json()) as ReturnType<typeof status>;
+    expect(untickStatus.chats.find((chat) => chat.id === ID_MERGED)?.allowed).toBe(false);
+    await expect(row).toHaveAttribute("aria-checked", "false");
+
+    expect(seen).toEqual([
+      `allowlist ${[JID_MERGED_PN, JID_MERGED_LID].sort().join(",")}`,
+      "allowlist ",
+    ]);
+  });
+
+  test("a partially allowlisted identity renders indeterminate and toggle completes it", async ({ page }) => {
+    await stubApi(page, {
+      rows: () => [mergedIdentity()],
+      allowlist: [JID_MERGED_PN],
+    });
+    await openPicker(page);
+
+    const row = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_MERGED}"]`);
+    await expect(row).toHaveAttribute("aria-checked", "mixed");
+    await expect(row).toHaveClass(/partial/);
+    await expect(row.locator('[data-testid="wa-chat-messages"]')).toBeVisible();
+
+    const responsePromise = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/whatsapp/allowlist") && response.request().method() === "PUT",
+    );
+    await row.click();
+    const response = await responsePromise;
+    expect((response.request().postDataJSON() as { jids: string[] }).jids.sort()).toEqual(
+      [JID_MERGED_PN, JID_MERGED_LID].sort(),
+    );
+    const returned = (await response.json()) as ReturnType<typeof status>;
+    expect(returned.chats.find((chat) => chat.id === ID_MERGED)?.allowed).toBe(true);
+    await expect(row).toHaveAttribute("aria-checked", "true");
+    await expect(row).not.toHaveClass(/partial/);
+  });
+
   test("adding a chat by number takes the server's payload and ticks the new row", async ({ page }) => {
     const seen = await stubApi(page);
     await openPicker(page);
@@ -202,7 +462,7 @@ test.describe("whatsapp conversation picker", () => {
     await page.locator('[data-testid="wa-chat-add-submit"]').click();
 
     await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveCount(3);
-    const added = page.locator(`[data-testid="wa-chat-row"][data-jid="${JID_ADDED}"]`);
+    const added = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_ADDED}"]`);
     await expect(added).toHaveAttribute("aria-checked", "true");
     await expect(page.locator('[data-testid="wa-chat-count"]')).toHaveText("3 conversations");
     expect(seen).toContain("chats +1 555 000 9999");
@@ -228,6 +488,19 @@ test.describe("whatsapp conversation picker", () => {
     );
   });
 
+  test("a sync failure renders the server's sentence instead of discarding it", async ({ page }) => {
+    const seen = await stubApi(page, {
+      sync: { status: 503, body: { error: "the bridge is offline" } },
+    });
+    await openPicker(page);
+
+    await page.locator('[data-testid="wa-chat-sync"]').click();
+    await expect(page.locator('[data-testid="wa-chat-sync-error"]')).toContainText(
+      "the bridge is offline",
+    );
+    expect(seen).toEqual(["sync"]);
+  });
+
   test("zero chats says the history is missing and still offers both ways forward", async ({ page }) => {
     await stubApi(page, { rows: () => [] });
     await openPicker(page);
@@ -250,15 +523,159 @@ test.describe("whatsapp conversation picker", () => {
     await expect(page.locator('[data-testid="wa-chat-row"]')).toHaveCount(2);
     await expect(page.locator('[data-testid="wa-chat-row"][aria-checked="true"]')).toHaveCount(0);
     await expect(page.locator("#import-summary")).toHaveText("Nothing selected yet");
+    await expect(page.locator('[data-testid="wa-import-hint"]')).toHaveText("Pick chats first");
     await expect(page.locator('[data-testid="wa-chat-import"]')).toBeDisabled();
 
-    await page.locator(`[data-testid="wa-chat-row"][data-jid="${JID_GROUP}"]`).click();
+    await page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_GROUP}"]`).click();
 
     await expect(
-      page.locator(`[data-testid="wa-chat-row"][data-jid="${JID_GROUP}"]`),
+      page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_GROUP}"]`),
     ).toHaveAttribute("aria-checked", "true");
     await expect(page.locator("#import-summary")).toHaveText("Import 1 conversation");
     await expect(page.locator('[data-testid="wa-chat-import"]')).toBeEnabled();
+  });
+
+  test("expanding a group fetches its roster once and renders names, numbers and admins", async ({ page }) => {
+    const seen = await stubApi(page, {
+      members: () => ({
+        state: "ready",
+        count: 3,
+        fetched_at: "2026-12-20T10:00:00Z",
+        error: null,
+        members: [
+          {
+            jid: "12345@lid",
+            display_name: "Amina",
+            phone_number: "15550001111",
+            is_admin: false,
+            alias_jids: ["12345@lid", "15550001111@s.whatsapp.net"],
+          },
+          {
+            jid: "15550002222@s.whatsapp.net",
+            display_name: null,
+            phone_number: null,
+            is_admin: false,
+            alias_jids: ["15550002222@s.whatsapp.net"],
+          },
+          {
+            jid: "15550003333@s.whatsapp.net",
+            display_name: "Chidi",
+            phone_number: "15550003333",
+            is_admin: true,
+            alias_jids: ["15550003333@s.whatsapp.net"],
+          },
+        ],
+      }),
+    });
+    await openPicker(page);
+
+    const groupRow = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_GROUP}"]`);
+    const toggle = groupRow.locator('[data-testid="wa-group-toggle"]');
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(page.locator('[data-testid="wa-group-member-count"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="wa-group-members"]')).toHaveCount(0);
+    expect(seen).toEqual([]);
+
+    await toggle.click();
+    await expect(page.locator('[data-testid="wa-group-members"]')).toBeVisible();
+    await expect(page.locator('[data-testid="wa-member-row"]')).toHaveCount(3);
+    const rows = page.locator('[data-testid="wa-member-row"]');
+    await expect(rows.nth(0)).toContainText("Amina");
+    await expect(rows.nth(0)).toContainText("+1 555 000 1111");
+    await expect(rows.nth(1)).toContainText("Unknown name");
+    await expect(rows.nth(1)).toContainText("Number unknown");
+    await expect(page.locator('[data-testid="wa-member-admin"]')).toHaveCount(1);
+    await expect(page.locator('[data-testid="wa-group-members-count"]')).toHaveText("3 members");
+    await expect(page.locator('[data-testid="wa-group-member-count"]')).toHaveText("3 members");
+    await expect(groupRow).toHaveAttribute("aria-checked", "false");
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(seen).toEqual([`members ${JID_GROUP}`]);
+
+    // Collapsing and reopening reuses the block already on the page: no second request.
+    await toggle.click();
+    await expect(page.locator('[data-testid="wa-group-members"]')).toHaveCount(0);
+    await toggle.click();
+    await expect(page.locator('[data-testid="wa-group-members"]')).toBeVisible();
+    expect(seen).toEqual([`members ${JID_GROUP}`]);
+
+    // Direct chats never show a member count or a roster disclosure.
+    const directRow = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_DIRECT}"]`);
+    await expect(directRow.locator('[data-testid="wa-group-toggle"]')).toHaveCount(0);
+    await expect(directRow).not.toContainText("members");
+  });
+
+  test("a failed roster shows an error with Retry and recovers on retry", async ({ page }) => {
+    let attempts = 0;
+    const seen = await stubApi(page, {
+      members: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            state: "error",
+            count: null,
+            fetched_at: null,
+            error: "could not load group members: group lookup offline",
+            members: [],
+          };
+        }
+        return {
+          state: "ready",
+          count: 1,
+          fetched_at: "2026-12-20T10:05:00Z",
+          error: null,
+          members: [
+            {
+              jid: "15550001111@s.whatsapp.net",
+              display_name: "Amina",
+              phone_number: "15550001111",
+              is_admin: false,
+              alias_jids: ["15550001111@s.whatsapp.net"],
+            },
+          ],
+        };
+      },
+    });
+    await openPicker(page);
+
+    const groupRow = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_GROUP}"]`);
+    await groupRow.locator('[data-testid="wa-group-toggle"]').click();
+    await expect(page.locator('[data-testid="wa-group-members-error"]')).toContainText(
+      "group lookup offline",
+    );
+    await expect(page.locator('[data-testid="wa-group-members-retry"]')).toBeVisible();
+    await expect(page.locator('[data-testid="wa-group-members-count"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="wa-member-row"]')).toHaveCount(0);
+
+    await page.locator('[data-testid="wa-group-members-retry"]').click();
+    await expect(page.locator('[data-testid="wa-member-row"]')).toHaveCount(1);
+    await expect(page.locator('[data-testid="wa-group-members-count"]')).toHaveText("1 member");
+    await expect(page.locator('[data-testid="wa-group-members-error"]')).toHaveCount(0);
+    expect(attempts).toBe(2);
+    expect(seen).toEqual([`members ${JID_GROUP}`, `members ${JID_GROUP}`]);
+  });
+
+  test("a cached status count shows on the group row before expansion", async ({ page }) => {
+    const cached = chats.map((row) =>
+      row.is_group
+        ? {
+            ...row,
+            members: {
+              state: "ready" as const,
+              count: 4,
+              fetched_at: "2026-12-20T09:00:00Z",
+              error: null,
+              members: [],
+            },
+          }
+        : row,
+    );
+    const seen = await stubApi(page, { rows: () => cached });
+    await openPicker(page);
+
+    const groupRow = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_GROUP}"]`);
+    await expect(groupRow.locator('[data-testid="wa-group-member-count"]')).toHaveText("4 members");
+    await expect(page.locator('[data-testid="wa-group-members"]')).toHaveCount(0);
+    expect(seen).toEqual([]);
   });
 
   test("captures the picker at desktop and phone widths", async ({ page }, testInfo) => {

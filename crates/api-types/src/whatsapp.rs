@@ -36,26 +36,121 @@ pub enum WhatsAppLinkState {
     Failed { reason: String },
 }
 
-/// One chat as the phone reports it, plus whether this account allows it.
+/// One chat identity as the phone reports it, merged across all its JIDs,
+/// plus whether this account allows it.
 ///
 /// Rendered as the Choose step's chat list (mock v35: `pickBlock()`): the tick
 /// boxes toggle `allowed` through `PUT /api/v1/whatsapp/allowlist`, and this
 /// row carries only counts — never message bodies, which stay behind the
 /// allowlist gate even for the owning account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WhatsAppChat {
-    pub jid: String,
+pub struct WhatsAppChatIdentity {
+    /// Stable within a user: `pn:<digits>` for a resolved 1:1 person,
+    /// `jid:<jid>` for an unmapped LID or a group.
+    pub id: String,
     pub display_name: Option<String>,
     pub is_group: bool,
-    /// Whether history import may touch this chat.
+    /// Digits only, display formatted by the client. Empty for groups and
+    /// unmapped LIDs.
+    pub phone_numbers: Vec<String>,
+    /// Every underlying JID; allowlisting this identity writes all of them.
+    pub aliases: Vec<String>,
+    /// True only when every alias is in the allowlist.
     pub allowed: bool,
-    /// Messages the bridge has buffered for this chat, imported or not.
+    pub identity_state: IdentityState,
+    /// Messages the bridge has buffered for this identity, imported or not.
     pub buffered_messages: usize,
-    /// People in the chat: 2 for a 1:1 chat, the distinct senders this server
-    /// has observed for a group. The bridge never fetches a group's full
-    /// roster, so a group this account has not yet seen traffic from reports
-    /// its known lower bound, not a definitive member list.
-    pub member_count: usize,
+    pub messages: WhatsAppMessageCount,
+    /// Group roster summary; the member list is fetched separately.
+    pub members: WhatsAppMembers,
+}
+
+/// How well an identity's phone number is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityState {
+    /// A phone-number identity, either direct or resolved from a LID alias.
+    Resolved,
+    /// A LID with no known phone-number mapping; never guess one.
+    Unmapped,
+    /// A chat that is not a resolved direct person, such as a group.
+    Standalone,
+}
+
+/// Per-identity distinct message counts across every alias.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppMessageCount {
+    pub imported: usize,
+    pub pending: usize,
+    pub total: usize,
+}
+
+/// How much of a group's roster this response knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhatsAppMembersState {
+    Unknown,
+    Loading,
+    Ready,
+    Error,
+    NotApplicable,
+}
+
+impl Default for WhatsAppMembersState {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+
+/// One member of a WhatsApp group, as the roster route reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppChatMember {
+    pub jid: String,
+    pub display_name: Option<String>,
+    pub phone_number: Option<String>,
+    pub is_admin: bool,
+    pub alias_jids: Vec<String>,
+}
+
+/// `POST /api/v1/whatsapp/chats/members`: the full roster of one group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppMembersRequest {
+    /// The group's `...@g.us` JID.
+    pub jid: String,
+}
+
+/// Group roster summary carried on status rows; `members` is filled by the
+/// on-demand members route and stays empty here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppMembers {
+    pub state: WhatsAppMembersState,
+    pub count: Option<usize>,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub members: Vec<WhatsAppChatMember>,
+}
+
+impl Default for WhatsAppMembers {
+    fn default() -> Self {
+        Self {
+            state: WhatsAppMembersState::Unknown,
+            count: None,
+            fetched_at: None,
+            error: None,
+            members: Vec::new(),
+        }
+    }
+}
+
+/// Background directory-resolution progress, so the UI can explain why a row
+/// still says its number is unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppEnrichment {
+    /// Direct LID chats still waiting for a phone-number mapping.
+    pub pending: usize,
+    /// Whether a bounded resolver is currently running for this user.
+    pub running: bool,
 }
 
 /// `GET /api/v1/whatsapp`.
@@ -65,9 +160,10 @@ pub struct WhatsAppStatus {
     pub disclosure: String,
     /// The JID allowlist as stored; empty means "import nothing".
     pub allowlist: Vec<String>,
-    pub chats: Vec<WhatsAppChat>,
+    pub chats: Vec<WhatsAppChatIdentity>,
     pub last_sync_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    pub enrichment: WhatsAppEnrichment,
 }
 
 /// `POST /api/v1/whatsapp/chats`: add a chat before the phone has reported it.
@@ -114,12 +210,19 @@ pub struct WhatsAppImportReport {
     /// therefore not imported. Attachments are never downloaded; counting them
     /// here keeps the skip visible instead of silent.
     pub media_skipped: usize,
+    /// Messages whose classification failed and therefore landed under Inbox.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tag_fallback: usize,
     /// True when the account's allowlist holds no chats at all (ticket STRD-65).
     ///
     /// The honest answer there is "nothing is picked yet", not a skip count:
     /// `chats_skipped` would otherwise read like a fault when the real answer
     /// is that the Choose step has not been used.
     pub allowlist_empty: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]
@@ -146,18 +249,65 @@ mod tests {
     }
 
     #[test]
-    fn chat_round_trips_through_json_with_member_count() {
-        let chat = WhatsAppChat {
-            jid: "15550100@s.whatsapp.net".to_owned(),
+    fn chat_round_trips_through_json_with_identity_fields() {
+        let chat = WhatsAppChatIdentity {
+            id: "pn:15550100".to_owned(),
             display_name: Some("Ana".to_owned()),
             is_group: false,
+            phone_numbers: vec!["15550100".to_owned()],
+            aliases: vec!["15550100@s.whatsapp.net".to_owned(), "12345@lid".to_owned()],
             allowed: true,
+            identity_state: IdentityState::Resolved,
             buffered_messages: 3,
-            member_count: 2,
+            messages: WhatsAppMessageCount {
+                imported: 4,
+                pending: 3,
+                total: 7,
+            },
+            members: WhatsAppMembers::default(),
         };
         let json = serde_json::to_string(&chat).expect("serialize");
-        let back: WhatsAppChat = serde_json::from_str(&json).expect("deserialize");
+        let back: WhatsAppChatIdentity = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(chat, back);
+        assert!(json.contains("\"identity_state\":\"resolved\""));
+    }
+
+    #[test]
+    fn unmapped_identity_state_serializes_snake_case() {
+        let json = serde_json::to_string(&IdentityState::Unmapped).expect("serialize");
+        assert_eq!(json, "\"unmapped\"");
+    }
+
+    #[test]
+    fn status_round_trips_with_identities_and_enrichment() {
+        let status = WhatsAppStatus {
+            state: WhatsAppLinkState::Linked,
+            disclosure: WHATSAPP_DISCLOSURE.to_owned(),
+            allowlist: vec!["15550100@s.whatsapp.net".to_owned()],
+            chats: vec![WhatsAppChatIdentity {
+                id: "pn:15550100".to_owned(),
+                display_name: Some("Ana".to_owned()),
+                is_group: false,
+                phone_numbers: vec!["15550100".to_owned()],
+                aliases: vec!["15550100@s.whatsapp.net".to_owned()],
+                allowed: true,
+                identity_state: IdentityState::Resolved,
+                buffered_messages: 1,
+                messages: WhatsAppMessageCount::default(),
+                members: WhatsAppMembers::default(),
+            }],
+            last_sync_at: None,
+            last_error: None,
+            enrichment: WhatsAppEnrichment {
+                pending: 2,
+                running: false,
+            },
+        };
+        let json = serde_json::to_string(&status).expect("serialize");
+        let back: WhatsAppStatus = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(status, back);
+        let members = serde_json::to_string(&WhatsAppMembers::default()).expect("serialize");
+        assert!(members.contains("\"state\":\"unknown\""));
     }
 
     #[test]
@@ -167,6 +317,7 @@ mod tests {
             chats_skipped: 494,
             notes_created: 0,
             media_skipped: 0,
+            tag_fallback: 2,
             allowlist_empty: true,
         };
         let json = serde_json::to_string(&report).expect("serialize");

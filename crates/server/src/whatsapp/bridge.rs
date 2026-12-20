@@ -130,6 +130,19 @@ pub struct ChatSummary {
     pub is_group: bool,
 }
 
+/// One member of a group roster, as the bridge reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMember {
+    /// The member's primary JID, normalised by this server.
+    pub jid: String,
+    pub display_name: Option<String>,
+    /// Phone number digits when the phone reports them, never guessed.
+    pub phone_number: Option<String>,
+    pub is_admin: bool,
+    /// Every JID this member is known by, including the primary JID.
+    pub alias_jids: Vec<String>,
+}
+
 /// One message the bridge has buffered, text already extracted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferedMessage {
@@ -373,11 +386,25 @@ pub trait WhatsAppSession: Send + Sync {
     /// Every chat the phone has reported so far.
     fn chats(&self) -> Vec<ChatSummary>;
 
+    /// Resolve a direct LID to its phone-number JID using the client's bounded
+    /// cache-aside lookup. `Ok(None)` means no mapping is known yet; an error
+    /// is a failed lookup the caller may retry later.
+    fn resolve_lid(&self, jid: Jid) -> BoxFuture<'_, Result<Option<Jid>, WhatsAppError>>;
+
+    /// Fetch a group's current participants. This always reaches the network;
+    /// callers cache the result rather than calling it from status.
+    fn group_members(&self, jid: Jid) -> BoxFuture<'_, Result<Vec<GroupMember>, WhatsAppError>>;
+
     /// The messages buffered so far, without consuming them.
     ///
     /// Status polling must not swallow a message the next import needs, so the
     /// buffered view is separate from [`WhatsAppSession::drain`].
     fn peek(&self) -> Vec<BufferedMessage>;
+
+    /// Remove only the identified buffered messages, keyed by `(chat JID,
+    /// message id)`, leaving every other message queued — including messages
+    /// for the same chat that arrived after the caller's snapshot.
+    fn consume(&self, messages: &[(Jid, String)]) -> Vec<BufferedMessage>;
 
     /// Hand over the messages buffered since the last drain.
     ///
