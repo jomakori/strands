@@ -50,6 +50,30 @@ pub struct WhatsAppImport {
 }
 
 impl WhatsAppImport {
+    pub fn job_id(self) -> Option<Uuid> {
+        (self.job_id)()
+    }
+
+    pub fn job(self) -> Option<ImportJob> {
+        (self.job)()
+    }
+
+    pub fn minimized(self) -> bool {
+        (self.minimized)()
+    }
+
+    pub fn busy(self) -> bool {
+        (self.busy)()
+    }
+
+    fn polling(self) -> bool {
+        (self.polling)()
+    }
+
+    pub fn notice(self) -> Option<String> {
+        (self.notice)()
+    }
+
     /// Begin following a newly accepted job.
     pub fn start(mut self, accepted: ImportJobAccepted) {
         self.job_id.set(Some(accepted.job_id));
@@ -57,11 +81,11 @@ impl WhatsAppImport {
         self.minimized.set(false);
         self.busy.set(false);
         self.notice.set(None);
-        let _ = write_stored(&StoredJob {
+        let _ = write_stored(Some(&StoredJob {
             job_id: accepted.job_id,
             minimized: false,
             dismissed: false,
-        });
+        }));
     }
 
     fn adopt(mut self, job: ImportJob, minimized: bool) {
@@ -71,22 +95,22 @@ impl WhatsAppImport {
         self.minimized.set(minimized);
         self.busy.set(false);
         self.notice.set(None);
-        let _ = write_stored(&StoredJob {
+        let _ = write_stored(Some(&StoredJob {
             job_id: id,
             minimized,
             dismissed: false,
-        });
+        }));
     }
 
     /// Collapse the dialog into the floating pill without losing the job.
     pub fn minimize(mut self) {
         self.minimized.set(true);
         if let Some(id) = self.job_id() {
-            let _ = write_stored(&StoredJob {
+            let _ = write_stored(Some(&StoredJob {
                 job_id: id,
                 minimized: true,
                 dismissed: false,
-            });
+            }));
         }
     }
 
@@ -94,11 +118,11 @@ impl WhatsAppImport {
     pub fn expand(mut self) {
         self.minimized.set(false);
         if let Some(id) = self.job_id() {
-            let _ = write_stored(&StoredJob {
+            let _ = write_stored(Some(&StoredJob {
                 job_id: id,
                 minimized: false,
                 dismissed: false,
-            });
+            }));
         }
     }
 
@@ -112,11 +136,11 @@ impl WhatsAppImport {
         self.notice.set(None);
         match dismissed_id {
             Some(job_id) => {
-                let _ = write_stored(&StoredJob {
+                let _ = write_stored(Some(&StoredJob {
                     job_id,
                     minimized: false,
                     dismissed: true,
-                });
+                }));
             }
             None => {
                 let _ = write_stored(None);
@@ -148,11 +172,11 @@ impl WhatsAppImport {
                     let minimized = this.minimized();
                     this.job.set(Some(updated));
                     this.notice.set(None);
-                    let _ = write_stored(&StoredJob {
+                    let _ = write_stored(Some(&StoredJob {
                         job_id,
                         minimized,
                         dismissed: false,
-                    });
+                    }));
                 }
                 Err(error) => {
                     this.notice.set(Some(format!(
@@ -286,11 +310,11 @@ async fn poll_once(mut controller: WhatsAppImport) {
             let minimized = controller.minimized();
             controller.job.set(Some(updated));
             controller.notice.set(None);
-            let _ = write_stored(&StoredJob {
+            let _ = write_stored(Some(&StoredJob {
                 job_id: id,
                 minimized,
                 dismissed: false,
-            });
+            }));
             if status_terminal {
                 controller.busy.set(false);
             }

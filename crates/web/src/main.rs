@@ -32,7 +32,6 @@ mod whatsapp_pick;
 use dioxus::prelude::*;
 
 use home::Grid;
-use routes::Route;
 use session::Session;
 
 /// Styles ship inside the bundle: one artifact, no extra request, no external host. The

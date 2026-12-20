@@ -86,20 +86,15 @@ pub struct WhatsAppMessageCount {
 }
 
 /// How much of a group's roster this response knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WhatsAppMembersState {
+    #[default]
     Unknown,
     Loading,
     Ready,
     Error,
     NotApplicable,
-}
-
-impl Default for WhatsAppMembersState {
-    fn default() -> Self {
-        Self::Unknown
-    }
 }
 
 /// One member of a WhatsApp group, as the roster route reports it.

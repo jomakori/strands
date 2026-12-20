@@ -322,8 +322,8 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
     let mut saved_checked = use_signal(|| initial_checked.clone());
     let mut allowlist = use_signal(|| initial_allowlist.clone());
     let mut saved_allowlist = use_signal(|| initial_allowlist.clone());
-    let mut saving = use_signal(|| false);
-    let mut allowlist_error = use_signal(|| None::<String>);
+    let saving = use_signal(|| false);
+    let allowlist_error = use_signal(|| None::<String>);
     let mut add_number = use_signal(String::new);
     let mut add_error = use_signal(|| None::<String>);
     let mut add_busy = use_signal(|| false);
