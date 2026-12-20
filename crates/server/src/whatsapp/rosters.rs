@@ -21,8 +21,11 @@ pub fn roster_is_fresh(fetched_at: Option<DateTime<Utc>>) -> bool {
     })
 }
 
+type FlightKey = (Uuid, String);
+type FlightMap = HashMap<FlightKey, Arc<AsyncMutex<()>>>;
+
 struct Inner {
-    locks: Mutex<HashMap<(Uuid, String), Arc<AsyncMutex<()>>>>,
+    locks: Mutex<FlightMap>,
 }
 
 /// One async mutex per `(user, group)` pair, so concurrent expands of the same
@@ -56,11 +59,10 @@ impl RosterFlights {
                 .locks
                 .lock()
                 .expect("roster flight map is never poisoned");
-            let gate = locks
+            locks
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone();
-            gate
+                .clone()
         };
         let guard = Arc::clone(&gate).lock_owned().await;
         GroupFlight {
@@ -76,7 +78,7 @@ impl RosterFlights {
 /// waiter proceed and removes the map entry when nobody else references it.
 pub struct GroupFlight {
     inner: Arc<Inner>,
-    key: (Uuid, String),
+    key: FlightKey,
     gate: Option<Arc<AsyncMutex<()>>>,
     guard: Option<OwnedMutexGuard<()>>,
 }
