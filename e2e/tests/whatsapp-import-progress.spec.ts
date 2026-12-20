@@ -504,4 +504,24 @@ test.describe("WhatsApp import progress", () => {
     await expect(page.locator('[data-testid="wa-import-media-skipped"]')).toHaveText("0");
     await expect(page.locator('[data-testid="wa-import-issue-count"]')).toHaveText("0");
   });
+
+  test("captures the import dialog at desktop and phone widths", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-1440", "one capture set, both widths in it");
+    const api = await stubApi(page);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openPicker(page);
+    await startImport(page);
+    await expect(page.locator('[data-testid="wa-import-current"]')).toContainText("Phase 2 of 3", {
+      timeout: 4_000,
+    });
+    await page.screenshot({ path: "captures/whatsapp-import-progress.png", fullPage: true });
+
+    api.setJob(doneJob());
+    await expect(page.locator('[data-testid="wa-import-report"]')).toBeVisible({ timeout: 4_000 });
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.screenshot({
+      path: "captures/whatsapp-import-progress-mobile.png",
+      fullPage: true,
+    });
+  });
 });
