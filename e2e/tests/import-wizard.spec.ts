@@ -74,6 +74,7 @@ const WHATSAPP_LINKED_EMPTY = {
   chats: [],
   last_sync_at: null,
   last_error: null,
+  enrichment: { pending: 0, running: false },
 };
 
 // No session at all: never paired, or unlinked from the phone. The picker must
@@ -85,6 +86,7 @@ const WHATSAPP_UNLINKED_EMPTY = {
   chats: [],
   last_sync_at: null,
   last_error: null,
+  enrichment: { pending: 0, running: false },
 };
 
 // The bridge died on its own, with the server's reason to show verbatim.
@@ -95,6 +97,7 @@ const WHATSAPP_FAILED_EMPTY = {
   chats: [],
   last_sync_at: null,
   last_error: "the phone unlinked this device",
+  enrichment: { pending: 0, running: false },
 };
 
 function importResult(keys: string[]) {

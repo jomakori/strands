@@ -39,8 +39,8 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
 
 use super::bridge::{
-    BufferedMessage, ChatSummary, Jid, LinkState, MediaKind, PairingCode, SessionFactory,
-    WhatsAppError, WhatsAppSession,
+    BufferedMessage, ChatSummary, GroupMember, Jid, LinkState, MediaKind, PairingCode,
+    SessionFactory, WhatsAppError, WhatsAppSession,
 };
 use super::history;
 use crate::auth::identity::BoxFuture;
@@ -180,6 +180,28 @@ impl Shared {
             }
         }
         self.append(chunk.messages)
+    }
+
+    /// Remove only the identified messages, keyed by `(chat JID, message id)`,
+    /// keeping every message that was not part of the written batch.
+    fn consume(&self, messages: &[(Jid, String)]) -> Vec<BufferedMessage> {
+        let Ok(mut buffer) = self.buffer.lock() else {
+            return Vec::new();
+        };
+        let targets: HashSet<(&str, &str)> = messages
+            .iter()
+            .map(|(jid, message_id)| (jid.as_str(), message_id.as_str()))
+            .collect();
+        let mut consumed = Vec::new();
+        buffer.retain(|message| {
+            if targets.contains(&(message.jid.as_str(), message.message_id.as_str())) {
+                consumed.push(message.clone());
+                false
+            } else {
+                true
+            }
+        });
+        consumed
     }
 
     /// Append to the inbox in one pass: drop entries already buffered (same
@@ -346,12 +368,126 @@ impl WhatsAppSession for LiveSession {
             .collect()
     }
 
+    fn resolve_lid(&self, jid: Jid) -> BoxFuture<'_, Result<Option<Jid>, WhatsAppError>> {
+        Box::pin(async move {
+            let client = self
+                .handle
+                .lock()
+                .expect("handle is never poisoned")
+                .as_ref()
+                .map(BotHandle::client);
+            let Some(client) = client else {
+                return Err(WhatsAppError::NotLinked);
+            };
+            let wa_jid = jid
+                .as_str()
+                .parse::<whatsapp_rust::Jid>()
+                .map_err(|error| {
+                    WhatsAppError::Transport(format!("cannot resolve LID {jid}: {error}"))
+                })?;
+            let entry = client
+                .get_lid_pn_entry(&wa_jid)
+                .await
+                .map_err(|error| WhatsAppError::Transport(format!("LID lookup failed: {error}")))?;
+            let Some(entry) = entry else {
+                return Ok(None);
+            };
+            let pn =
+                Jid::parse(&format!("{}@s.whatsapp.net", entry.phone_number)).map_err(|error| {
+                    WhatsAppError::Transport(format!(
+                        "WhatsApp returned an invalid phone number for {jid}: {error}"
+                    ))
+                })?;
+            Ok(Some(pn))
+        })
+    }
+
+    fn group_members(&self, jid: Jid) -> BoxFuture<'_, Result<Vec<GroupMember>, WhatsAppError>> {
+        Box::pin(async move {
+            let client = self
+                .handle
+                .lock()
+                .expect("handle is never poisoned")
+                .as_ref()
+                .map(BotHandle::client);
+            let Some(client) = client else {
+                return Err(WhatsAppError::NotLinked);
+            };
+            let wa_jid = jid
+                .as_str()
+                .parse::<whatsapp_rust::Jid>()
+                .map_err(|error| {
+                    WhatsAppError::Transport(format!("invalid group JID {jid}: {error}"))
+                })?;
+            let metadata = client
+                .groups()
+                .fetch_metadata(&wa_jid)
+                .await
+                .map_err(|error| {
+                    WhatsAppError::Transport(format!("group metadata lookup failed: {error}"))
+                })?;
+
+            let mut members = Vec::with_capacity(metadata.participants.len());
+            for participant in metadata.participants {
+                let Ok(primary) = Jid::parse(&participant.jid.to_string()) else {
+                    continue;
+                };
+                let mut alias_jids = vec![primary.clone()];
+                if let Some(lid) = participant
+                    .lid
+                    .as_ref()
+                    .and_then(|lid| Jid::parse(&lid.to_string()).ok())
+                    && !alias_jids.contains(&lid)
+                {
+                    alias_jids.push(lid);
+                }
+                let display_name = participant
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.display_name.as_ref())
+                    .map(|name| name.to_string())
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        participant
+                            .username
+                            .as_ref()
+                            .map(|name| name.to_string())
+                            .filter(|name| !name.trim().is_empty())
+                    });
+                let phone_number = participant.phone_number.as_ref().and_then(|pn| {
+                    Jid::parse(&pn.to_string())
+                        .ok()
+                        .and_then(|pn| {
+                            pn.as_str()
+                                .split_once('@')
+                                .map(|(digits, _)| digits.to_owned())
+                        })
+                        .filter(|digits| {
+                            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                });
+                members.push(GroupMember {
+                    jid: primary.to_string(),
+                    display_name,
+                    phone_number,
+                    is_admin: participant.is_admin(),
+                    alias_jids: alias_jids.into_iter().map(|jid| jid.to_string()).collect(),
+                });
+            }
+            Ok(members)
+        })
+    }
+
     fn peek(&self) -> Vec<BufferedMessage> {
         self.shared
             .buffer
             .lock()
             .expect("inbox is never poisoned")
             .clone()
+    }
+
+    fn consume(&self, messages: &[(Jid, String)]) -> Vec<BufferedMessage> {
+        self.shared.consume(messages)
     }
 
     fn drain(&self) -> Vec<BufferedMessage> {
@@ -768,6 +904,49 @@ mod tests {
         let buffer = shared.buffer.lock().expect("inbox is never poisoned");
         assert_eq!(buffer.len(), BUFFER_LIMIT);
         assert_eq!(buffer.last().expect("last").message_id, "last");
+    }
+
+    #[test]
+    fn consume_removes_only_the_named_messages() {
+        let shared = Shared::new(LinkState::Linked);
+        let handled = jid("15551230000@s.whatsapp.net");
+        let unselected = jid("15550200@s.whatsapp.net");
+        let mut other = message("B1");
+        other.jid = unselected.clone();
+        let mut late = message("A3");
+        late.jid = handled.clone();
+        shared.append(vec![message("A1"), other, message("A2"), late.clone()]);
+        let keys = |ids: &[&str]| -> Vec<(Jid, String)> {
+            ids.iter()
+                .map(|id| (handled.clone(), (*id).to_owned()))
+                .collect()
+        };
+
+        let consumed = shared.consume(&keys(&["A1", "A2"]));
+        let ids: Vec<&str> = consumed.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["A1", "A2"]);
+        assert_eq!(
+            shared.buffer.lock().expect("inbox is never poisoned").len(),
+            2,
+            "a newer message for the same chat stays buffered"
+        );
+        assert_eq!(
+            shared.consume(&[]).len(),
+            0,
+            "nothing named consumes nothing"
+        );
+        assert_eq!(
+            shared
+                .consume(&[(handled.clone(), "missing".to_owned())])
+                .len(),
+            0
+        );
+        let buffer = shared.buffer.lock().expect("inbox is never poisoned");
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer[0].jid, unselected);
+        assert_eq!(buffer[0].message_id, "B1");
+        assert_eq!(buffer[1].jid, handled);
+        assert_eq!(buffer[1].message_id, "A3");
     }
 
     #[test]

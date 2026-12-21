@@ -95,6 +95,12 @@ pub struct ImportJob {
     pub container: Option<String>,
     /// Items this job wrote; stays put when the job is cancelled.
     pub imported: i32,
+    /// Notes this job inserted, for the import final report.
+    #[serde(default)]
+    pub notes_imported: i32,
+    /// Attachment-only messages skipped because attachments are not downloaded.
+    #[serde(default)]
+    pub notes_media_skipped: i32,
     /// Share of the job's item counters that is done, 0-100.
     pub percent: u8,
     pub status: ImportJobStatus,
@@ -113,6 +119,8 @@ mod tests {
             connector: "whatsapp".to_owned(),
             container: Some("Family".to_owned()),
             imported: 2,
+            notes_imported: 5,
+            notes_media_skipped: 1,
             percent: 50,
             status: ImportJobStatus::NeedsAttention,
             phases: vec![ImportJobPhase {
@@ -135,6 +143,23 @@ mod tests {
             json.contains("\"needs_attention\""),
             "status pill is snake_case on the wire: {json}"
         );
+    }
+
+    #[test]
+    fn older_job_json_defaults_the_new_note_counters() {
+        let json = serde_json::json!({
+            "id": Uuid::from_u128(7),
+            "connector": "whatsapp",
+            "container": null,
+            "imported": 2,
+            "percent": 50,
+            "status": "done",
+            "phases": [],
+            "issues": []
+        });
+        let job: ImportJob = serde_json::from_value(json).expect("deserialize older job");
+        assert_eq!(job.notes_imported, 0);
+        assert_eq!(job.notes_media_skipped, 0);
     }
 
     #[test]

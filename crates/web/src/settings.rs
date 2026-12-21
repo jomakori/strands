@@ -44,6 +44,12 @@ fn imported_line(report: &WhatsAppImportReport) -> String {
             report.media_skipped
         ));
     }
+    if report.tag_fallback > 0 {
+        line.push_str(&format!(
+            " AI classification unavailable for {} messages — filed under Inbox.",
+            report.tag_fallback
+        ));
+    }
     line
 }
 

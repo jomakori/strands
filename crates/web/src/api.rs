@@ -16,10 +16,11 @@ use serde::de::DeserializeOwned;
 use strands_api_types::{
     CategorySummary, CollectionItem, CollectionSummary, ConnectorHistory, ConnectorImportRequest,
     ConnectorImportResult, ConnectorPreview, ConnectorSummary, CreateCollection,
-    EditSummaryRequest, GenerateSummaryRequest, JudgeLinksResponse, LinkSummary, NewTag, NewThread,
-    PhotoPickResult, PhotoSession, PlaceDetail, Profile, SearchResult, SummaryHistory,
-    SummaryVersion, TagDetail, TagSummary, ThreadDetail, ThreadSummary, WhatsAppAddChat,
-    WhatsAppAllowlist, WhatsAppImportReport, WhatsAppPairRequest, WhatsAppStatus,
+    EditSummaryRequest, GenerateSummaryRequest, ImportJob, ImportJobAccepted, JudgeLinksResponse,
+    LinkSummary, NewTag, NewThread, PhotoPickResult, PhotoSession, PlaceDetail, Profile,
+    SearchResult, SummaryHistory, SummaryVersion, TagDetail, TagSummary, ThreadDetail,
+    ThreadSummary, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppImportReport, WhatsAppMembers,
+    WhatsAppMembersRequest, WhatsAppPairRequest, WhatsAppStatus,
 };
 use uuid::Uuid;
 
@@ -249,6 +250,9 @@ pub const KML_PATH: &str = "/api/v1/places/kml";
 /// working.
 pub const WHATSAPP_QR_PATH: &str = "/api/v1/whatsapp/qr.svg";
 
+/// Connector id used for WhatsApp job routes.
+const WHATSAPP_CONNECTOR_ID: &str = "whatsapp";
+
 /// `GET /api/v1/whatsapp` — link state, the phone's chat snapshot, the
 /// allowlist and the unofficial-bridge disclosure.
 pub async fn whatsapp_status() -> Result<WhatsAppStatus, ApiError> {
@@ -273,9 +277,9 @@ pub async fn whatsapp_pair_with_phone(phone: String) -> Result<WhatsAppStatus, A
 }
 
 /// `POST /api/v1/whatsapp/sync` — ask the phone for new messages, then import
-/// the allowlisted ones.
+/// the allowlisted ones. Keeps the server's own refusal sentence on failure.
 pub async fn whatsapp_sync() -> Result<WhatsAppImportReport, ApiError> {
-    post_no_body("/api/v1/whatsapp/sync").await
+    post_no_body_reason("/api/v1/whatsapp/sync").await
 }
 
 /// `POST /api/v1/whatsapp/disconnect` — unlink the phone and purge the stored
@@ -298,16 +302,52 @@ pub async fn whatsapp_add_chat(
     post_json_reason("/api/v1/whatsapp/chats", &body).await
 }
 
+/// `POST /api/v1/whatsapp/chats/members` — fetch one group's roster on demand;
+/// the server serves its 24-hour cache when fresh and reports vendor failures
+/// as a `state: "error"` roster instead of failing the request.
+pub async fn whatsapp_chat_members(jid: String) -> Result<WhatsAppMembers, ApiError> {
+    post_json_reason(
+        "/api/v1/whatsapp/chats/members",
+        &WhatsAppMembersRequest { jid },
+    )
+    .await
+}
+
 /// `PUT /api/v1/whatsapp/allowlist` — replace the whole list with `jids`:
 /// anything absent stops being imported, and an unknown jid answers 400.
 pub async fn whatsapp_set_allowlist(jids: Vec<String>) -> Result<WhatsAppStatus, ApiError> {
     put_json_reason("/api/v1/whatsapp/allowlist", &WhatsAppAllowlist { jids }).await
 }
 
-/// `POST /api/v1/whatsapp/import` — import the allowlisted backlog as it
-/// stands, without asking the phone for more first.
-pub async fn whatsapp_import() -> Result<WhatsAppImportReport, ApiError> {
+/// `POST /api/v1/whatsapp/import` — enqueue the allowlisted backlog and return
+/// the job the client follows for progress.
+pub async fn whatsapp_import() -> Result<ImportJobAccepted, ApiError> {
     post_no_body("/api/v1/whatsapp/import").await
+}
+
+/// `GET /api/v1/connectors/whatsapp/jobs/{job_id}` — one import job's header,
+/// phase rows and issues.
+pub async fn whatsapp_import_job(job_id: Uuid) -> Result<ImportJob, ApiError> {
+    get_json(&format!(
+        "/api/v1/connectors/{WHATSAPP_CONNECTOR_ID}/jobs/{job_id}"
+    ))
+    .await
+}
+
+/// `GET /api/v1/connectors/whatsapp/jobs/latest` — the newest job, so a reload
+/// can restore the progress view.
+pub async fn whatsapp_latest_import_job() -> Result<ImportJob, ApiError> {
+    get_json(&format!(
+        "/api/v1/connectors/{WHATSAPP_CONNECTOR_ID}/jobs/latest"
+    ))
+    .await
+}
+
+/// `POST /api/v1/connectors/whatsapp/jobs/{job_id}/cancel` — stop after the
+/// chat already in flight finishes.
+pub async fn whatsapp_cancel_import_job(job_id: Uuid) -> Result<ImportJob, ApiError> {
+    let path = format!("/api/v1/connectors/{WHATSAPP_CONNECTOR_ID}/jobs/{job_id}/cancel");
+    post_no_body_reason(&path).await
 }
 
 /// Where the Google Photos grant starts. Rendered as a link, not fetched: the
@@ -376,6 +416,11 @@ async fn put_json_reason<T: DeserializeOwned>(
 /// disconnect): the server reads the caller's session, nothing else.
 async fn post_no_body<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
     decode(Request::post(path).send().await?).await
+}
+
+/// POST-without-body that keeps the server's rejection sentence.
+async fn post_no_body_reason<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
+    decode_reason(Request::post(path).send().await?).await
 }
 
 /// Send one prepared request and decode its JSON body.

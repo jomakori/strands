@@ -26,12 +26,12 @@ mod settings;
 mod signin;
 mod state;
 mod view;
+mod whatsapp_import_job;
 mod whatsapp_pick;
 
 use dioxus::prelude::*;
 
 use home::Grid;
-use routes::Route;
 use session::Session;
 
 /// Styles ship inside the bundle: one artifact, no extra request, no external host. The
@@ -103,7 +103,7 @@ fn App() -> Element {
                     _ => rsx! { signin::SignIn { next: path.clone() } },
                 }
             }
-            Session::SignedIn(_) => rsx! { Router::<Route> {} },
+            Session::SignedIn(_) => rsx! { whatsapp_import_job::WhatsAppImportHost {} },
         }}
     }
 }

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
+use strands_api_types::WhatsAppChatMember;
 use strands_core::{Note, Source};
 use uuid::Uuid;
 
@@ -18,6 +19,7 @@ use crate::ingest::{FALLBACK_TAG_NAME, TagIndex, load_tag_names};
 use crate::secrets::{CURRENT_KEY_VERSION, Opened, SecretError, SecretKey};
 use crate::tagging::{TagItem, Tagger, assign_batches};
 use crate::whatsapp::bridge::{AllowList, ChatSummary, Jid};
+use crate::whatsapp::identity::RosterEntry;
 
 /// The `connectors.kind` this module owns.
 pub const CONNECTOR_KIND: &str = "whatsapp";
@@ -372,12 +374,190 @@ pub async fn chats(pool: &PgPool, user_id: Uuid) -> Result<Vec<StoredChat>, AppE
     Ok(chats)
 }
 
+/// How a LID→PN mapping was learned. Stored verbatim in the source column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasSource {
+    LidLookup,
+    GroupRoster,
+    Manual,
+}
+
+impl AliasSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LidLookup => "lid_lookup",
+            Self::GroupRoster => "group_roster",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+/// One stored LID→PN alias, read without the allowlist decision.
+#[derive(Debug, Clone)]
+pub struct StoredAlias {
+    pub lid_jid: Jid,
+    pub pn_jid: Jid,
+}
+
+/// Fetch the user's persisted LID↔PN aliases in a stable order.
+pub async fn aliases(pool: &PgPool, user_id: Uuid) -> Result<Vec<StoredAlias>, AppError> {
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT lid_jid, pn_jid FROM whatsapp_aliases \
+         WHERE user_id = $1 ORDER BY lid_jid",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut aliases = Vec::with_capacity(rows.len());
+    for (lid_jid, pn_jid) in rows {
+        let (Ok(lid_jid), Ok(pn_jid)) = (Jid::parse(&lid_jid), Jid::parse(&pn_jid)) else {
+            continue;
+        };
+        aliases.push(StoredAlias { lid_jid, pn_jid });
+    }
+    Ok(aliases)
+}
+
+/// Insert or refresh one LID→PN alias, recording where it came from and when.
+pub async fn upsert_alias(
+    pool: &PgPool,
+    user_id: Uuid,
+    lid_jid: &Jid,
+    pn_jid: &Jid,
+    source: AliasSource,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO whatsapp_aliases (user_id, lid_jid, pn_jid, source, observed_at) \
+         VALUES ($1, $2, $3, $4, now()) \
+         ON CONFLICT (user_id, lid_jid) DO UPDATE \
+         SET pn_jid = EXCLUDED.pn_jid, source = EXCLUDED.source, observed_at = now()",
+    )
+    .bind(user_id)
+    .bind(lid_jid.as_str())
+    .bind(pn_jid.as_str())
+    .bind(source.as_str())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Fetch cached group rosters keyed by the group JID.
+pub async fn rosters(pool: &PgPool, user_id: Uuid) -> Result<HashMap<Jid, RosterEntry>, AppError> {
+    let rows = sqlx::query_as::<_, (String, Option<serde_json::Value>, Option<DateTime<Utc>>)>(
+        "SELECT jid, roster, roster_fetched_at FROM whatsapp_chats \
+         WHERE user_id = $1 AND is_group AND roster IS NOT NULL ORDER BY jid",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut rosters = HashMap::new();
+    for (jid, roster, fetched_at) in rows {
+        let Ok(jid) = Jid::parse(&jid) else {
+            continue;
+        };
+        let Some(roster) = roster else {
+            continue;
+        };
+        let Ok(members) = serde_json::from_value::<Vec<WhatsAppChatMember>>(roster) else {
+            continue;
+        };
+        rosters.insert(
+            jid,
+            RosterEntry {
+                members,
+                fetched_at,
+            },
+        );
+    }
+    Ok(rosters)
+}
+
+/// Fetch one group's cached roster, keyed by its group JID.
+pub async fn roster(
+    pool: &PgPool,
+    user_id: Uuid,
+    jid: &Jid,
+) -> Result<Option<RosterEntry>, AppError> {
+    let row = sqlx::query_as::<_, (Option<serde_json::Value>, Option<DateTime<Utc>>)>(
+        "SELECT roster, roster_fetched_at FROM whatsapp_chats \
+         WHERE user_id = $1 AND jid = $2 AND is_group",
+    )
+    .bind(user_id)
+    .bind(jid.as_str())
+    .fetch_optional(pool)
+    .await?;
+    let Some((Some(roster), fetched_at)) = row else {
+        return Ok(None);
+    };
+    let Ok(members) = serde_json::from_value::<Vec<WhatsAppChatMember>>(roster) else {
+        return Ok(None);
+    };
+    Ok(Some(RosterEntry {
+        members,
+        fetched_at,
+    }))
+}
+
+/// Store one group's fetched roster and return the timestamp it was stamped
+/// with, so the response carries the same `fetched_at` the cache holds.
+pub async fn save_roster(
+    pool: &PgPool,
+    user_id: Uuid,
+    jid: &Jid,
+    members: &[WhatsAppChatMember],
+) -> Result<DateTime<Utc>, AppError> {
+    let roster = serde_json::to_value(members).map_err(|error| AppError::Internal {
+        context: "whatsapp roster",
+        source: sqlx::Error::Protocol(error.to_string()),
+    })?;
+    let fetched_at = sqlx::query_scalar(
+        "INSERT INTO whatsapp_chats (user_id, jid, is_group, roster, roster_fetched_at) \
+         VALUES ($1, $2, TRUE, $3, now()) \
+         ON CONFLICT (user_id, jid) DO UPDATE \
+         SET is_group = TRUE, roster = EXCLUDED.roster, roster_fetched_at = now() \
+         RETURNING roster_fetched_at",
+    )
+    .bind(user_id)
+    .bind(jid.as_str())
+    .bind(roster)
+    .fetch_one(pool)
+    .await?;
+    Ok(fetched_at)
+}
+
+/// Imported distinct message ids per chat JID, from one aggregate query.
+pub async fn imported_messages(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<HashMap<String, HashSet<String>>, AppError> {
+    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT meta->>'chat_jid' AS chat_jid, \
+                array_agg(DISTINCT external_id) AS message_ids \
+         FROM notes \
+         WHERE user_id = $1 AND source = 'whatsapp' \
+           AND external_id IS NOT NULL \
+           AND meta->>'chat_jid' IS NOT NULL \
+         GROUP BY 1",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(jid, ids)| (jid, ids.into_iter().collect()))
+        .collect())
+}
+
 /// What one write pass did: the notes it inserted, and the messages it
 /// deliberately left out because they carried an attachment and no text.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteOutcome {
     pub notes_created: usize,
     pub media_skipped: usize,
+    pub tag_fallback: usize,
+    pub tag_error: Option<String>,
 }
 
 /// Write one import pass inside a transaction: a thread per chat, one note per
@@ -385,9 +565,10 @@ pub struct WriteOutcome {
 ///
 /// Messages already imported are filtered out before any model call. The rest
 /// are classified in `BATCH_SIZE` chunks; a tagger failure falls back to `Inbox`
-/// so the import still succeeds. A redelivery that collides on
-/// `(user_id, dedupe_key)` rolls its savepoint back, so it creates no tag row
-/// either; `notes_created` counts only real insertions.
+/// and is reported through [`WriteOutcome::tag_fallback`] so callers never lose
+/// it. A redelivery that collides on `(user_id, dedupe_key)` rolls its
+/// savepoint back, so it creates no tag row either; `notes_created` counts only
+/// real insertions.
 pub async fn write_messages(
     pool: &PgPool,
     tagger: &dyn Tagger,
@@ -441,6 +622,7 @@ pub async fn write_messages(
         .collect();
 
     let mut names: HashMap<String, String> = HashMap::new();
+    let mut tag_fallback = false;
     if !pending.is_empty() {
         let existing = load_tag_names(pool, user_id).await?;
         let items: Vec<TagItem> = pending
@@ -454,7 +636,11 @@ pub async fn write_messages(
             .collect();
         let assigned = match assign_batches(tagger, &existing, &items).await {
             Ok(names) => names,
-            Err(_) => vec![FALLBACK_TAG_NAME.to_owned(); items.len()],
+            Err(error) => {
+                outcome.tag_error = Some(error.to_string());
+                tag_fallback = true;
+                vec![FALLBACK_TAG_NAME.to_owned(); items.len()]
+            }
         };
         for (position, name) in pending.iter().zip(assigned) {
             names.insert(candidates[*position].2.clone(), name);
@@ -554,6 +740,9 @@ pub async fn write_messages(
             .await?;
 
             outcome.notes_created += 1;
+            if tag_fallback {
+                outcome.tag_fallback += 1;
+            }
             newest = Some(match newest {
                 Some(previous) => previous.max(message.sent_at),
                 None => message.sent_at,

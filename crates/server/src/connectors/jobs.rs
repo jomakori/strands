@@ -30,10 +30,55 @@ pub async fn enqueue(
     container: Option<&str>,
     item_keys: &[String],
 ) -> Result<Uuid, AppError> {
+    let mut tx = pool.begin().await?;
+    let job_id = insert_job(&mut tx, user, connector, container, item_keys).await?;
+    tx.commit().await?;
+    Ok(job_id)
+}
+
+/// Record a job, or join the connector's active one. Returns the id and whether
+/// this call created a fresh job the caller must start.
+pub async fn enqueue_or_join(
+    pool: &PgPool,
+    user: Uuid,
+    connector: &str,
+    container: Option<&str>,
+    item_keys: &[String],
+) -> Result<(Uuid, bool), AppError> {
+    let mut tx = pool.begin().await?;
+    let lock_key = format!("{connector}:{user}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut *tx)
+        .await?;
+    let active: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE user_id = $1 AND connector = $2 \
+           AND state IN ('queued'::job_state, 'running'::job_state) \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(user)
+    .bind(connector)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(job_id) = active {
+        tx.commit().await?;
+        return Ok((job_id, false));
+    }
+    let job_id = insert_job(&mut tx, user, connector, container, item_keys).await?;
+    tx.commit().await?;
+    Ok((job_id, true))
+}
+
+async fn insert_job(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: Uuid,
+    connector: &str,
+    container: Option<&str>,
+    item_keys: &[String],
+) -> Result<Uuid, sqlx::Error> {
     let job_id = Uuid::new_v4();
     let payload = json!({ "item_keys": item_keys, "container": container }).to_string();
 
-    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO jobs (id, user_id, kind, payload, state, connector, container) \
          VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)",
@@ -45,7 +90,7 @@ pub async fn enqueue(
     .bind(JobState::Queued)
     .bind(connector)
     .bind(container)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     for (position, phase) in PHASES.iter().enumerate() {
@@ -65,11 +110,9 @@ pub async fn enqueue(
         .bind(JobPhaseState::Pending)
         .bind(total)
         .bind(position as i32)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
-
-    tx.commit().await?;
     Ok(job_id)
 }
 
@@ -206,7 +249,7 @@ async fn drive(
 }
 
 /// Claim a queued job; false when it was cancelled before it started.
-async fn begin(pool: &PgPool, job_id: Uuid, user: Uuid) -> Result<bool, sqlx::Error> {
+pub(crate) async fn begin(pool: &PgPool, job_id: Uuid, user: Uuid) -> Result<bool, sqlx::Error> {
     let claimed = sqlx::query(
         "UPDATE jobs SET state = $3, attempts = attempts + 1 \
          WHERE id = $1 AND user_id = $2 AND state = $4",
@@ -221,7 +264,11 @@ async fn begin(pool: &PgPool, job_id: Uuid, user: Uuid) -> Result<bool, sqlx::Er
     Ok(claimed == 1)
 }
 
-async fn is_cancelled(pool: &PgPool, job_id: Uuid, user: Uuid) -> Result<bool, sqlx::Error> {
+pub(crate) async fn is_cancelled(
+    pool: &PgPool,
+    job_id: Uuid,
+    user: Uuid,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1 AND user_id = $2 AND state = $3)",
     )
@@ -232,7 +279,7 @@ async fn is_cancelled(pool: &PgPool, job_id: Uuid, user: Uuid) -> Result<bool, s
     .await
 }
 
-async fn set_phase(
+pub(crate) async fn set_phase(
     pool: &PgPool,
     job_id: Uuid,
     user: Uuid,
@@ -275,7 +322,7 @@ async fn set_counters(
     Ok(())
 }
 
-async fn set_state(
+pub(crate) async fn set_state(
     pool: &PgPool,
     job_id: Uuid,
     user: Uuid,
@@ -290,6 +337,96 @@ async fn set_state(
     Ok(())
 }
 
+/// Mark a running job failed unless a cancel already won.
+pub(crate) async fn fail_if_running(
+    pool: &PgPool,
+    job_id: Uuid,
+    user: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE jobs SET state = $3 \
+         WHERE id = $1 AND user_id = $2 AND state = 'running'::job_state",
+    )
+    .bind(job_id)
+    .bind(user)
+    .bind(JobState::Failed)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Mark a running job completed unless a cancel already won.
+pub(crate) async fn complete_if_running(
+    pool: &PgPool,
+    job_id: Uuid,
+    user: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let affected = sqlx::query(
+        "UPDATE jobs SET state = $3 \
+         WHERE id = $1 AND user_id = $2 AND state = 'running'::job_state",
+    )
+    .bind(job_id)
+    .bind(user)
+    .bind(JobState::Completed)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected == 1)
+}
+
+/// Write both the phase progress and a connector-specific header counters.
+pub(crate) async fn set_import_progress(
+    pool: &PgPool,
+    job_id: Uuid,
+    user: Uuid,
+    done: i32,
+    imported: i32,
+    notes_imported: i32,
+    notes_media_skipped: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH phase AS ( \
+           UPDATE job_phases SET done = $4 \
+           WHERE job_id = $1 AND user_id = $2 AND phase = $3 \
+           RETURNING job_id) \
+         UPDATE jobs SET imported = $5, notes_imported = $6, notes_media_skipped = $7 \
+         WHERE id = $1 AND user_id = $2",
+    )
+    .bind(job_id)
+    .bind(user)
+    .bind(JobPhase::Import)
+    .bind(done)
+    .bind(imported)
+    .bind(notes_imported)
+    .bind(notes_media_skipped)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Set one phase's counter row without touching the job header.
+pub(crate) async fn set_phase_progress(
+    pool: &PgPool,
+    job_id: Uuid,
+    user: Uuid,
+    phase: JobPhase,
+    done: i32,
+    total: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE job_phases SET done = $4, total = $5 \
+         WHERE job_id = $1 AND user_id = $2 AND phase = $3",
+    )
+    .bind(job_id)
+    .bind(user)
+    .bind(phase)
+    .bind(done)
+    .bind(total)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn finish_failed(
     pool: &PgPool,
     job_id: Uuid,
@@ -300,7 +437,7 @@ async fn finish_failed(
     set_state(pool, job_id, user, JobState::Failed).await
 }
 
-async fn record_issue(
+pub(crate) async fn record_issue(
     pool: &PgPool,
     job_id: Uuid,
     user: Uuid,
@@ -344,8 +481,8 @@ pub async fn header(
         .execute(&mut *tx)
         .await?;
 
-    let job: Option<(JobState, i32, Option<String>)> = sqlx::query_as(
-        "SELECT state, imported, container FROM jobs \
+    let job: Option<(JobState, i32, Option<String>, i32, i32)> = sqlx::query_as(
+        "SELECT state, imported, container, notes_imported, notes_media_skipped FROM jobs \
          WHERE id = $1 AND user_id = $2 AND connector = $3",
     )
     .bind(job_id)
@@ -353,7 +490,8 @@ pub async fn header(
     .bind(connector)
     .fetch_optional(&mut *tx)
     .await?;
-    let (state, imported, container) = job.ok_or(AppError::NotFound)?;
+    let (state, imported, container, notes_imported, notes_media_skipped) =
+        job.ok_or(AppError::NotFound)?;
 
     let phase_rows: Vec<(JobPhase, JobPhaseState, i32, i32)> = sqlx::query_as(
         "SELECT phase, state, done, total FROM job_phases \
@@ -401,6 +539,8 @@ pub async fn header(
         connector: connector.to_owned(),
         container,
         imported,
+        notes_imported,
+        notes_media_skipped,
         percent: percent(&phases, state),
         status: status(state, needs_attention),
         phases,
