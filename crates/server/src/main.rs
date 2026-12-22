@@ -31,6 +31,9 @@ async fn main() {
         .with_target(true)
         .init();
 
+    // whatsapp-rust's ureq client uses rustls without installing a provider.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Auth config is resolved before the database is touched: with
     // `STRANDS_DEMO_MODE` set on a production-shaped deployment this is the
     // guard that refuses to start (ticket C3), and it has to fire before the
