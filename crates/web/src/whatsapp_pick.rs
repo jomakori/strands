@@ -403,7 +403,7 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
                         if history_sync.state == "running" {
                             "Importing history from WhatsApp — {history_sync.percent}%"
                         } else if history_sync.state == "idle" {
-                            "Re-link your phone for full WhatsApp history"
+                            "Requesting full history from WhatsApp"
                         } else {
                             "WhatsApp history sync hit a problem"
                         }

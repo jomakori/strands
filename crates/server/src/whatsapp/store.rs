@@ -615,19 +615,34 @@ pub async fn history_sync(
     ))
 }
 
-/// Mark a reclaimed link as needing a fresh pairing before full history can sync.
-pub async fn mark_history_sync_needs_relink(
+/// Clear the legacy relink error once the server takes over recovery.
+pub async fn clear_history_sync_relink_marker(
     pool: &PgPool,
     user_id: Uuid,
-    message: &str,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "INSERT INTO whatsapp_history_sync (user_id, state, percent, last_error, updated_at) \
-         VALUES ($1, 'idle', 0, $2, now()) \
-         ON CONFLICT (user_id) DO NOTHING",
+        "UPDATE whatsapp_history_sync SET last_error = NULL, updated_at = now() \
+         WHERE user_id = $1 AND state = 'idle' AND last_error ILIKE '%re-link%'",
     )
     .bind(user_id)
-    .bind(message)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Start a fresh full-history request for a restored link.
+pub async fn begin_history_sync_request(pool: &PgPool, user_id: Uuid) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO whatsapp_history_sync \
+            (user_id, state, percent, messages_received, chats_received, \
+             last_error, started_at, updated_at) \
+         VALUES ($1, 'running', 0, 0, 0, NULL, now(), now()) \
+         ON CONFLICT (user_id) DO UPDATE SET \
+           state = 'running', percent = 0, chunk_order = NULL, sync_type = NULL, \
+           messages_received = 0, chats_received = 0, last_error = NULL, \
+           started_at = now(), completed_at = NULL, updated_at = now()",
+    )
+    .bind(user_id)
     .execute(pool)
     .await?;
     Ok(())
