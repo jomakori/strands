@@ -122,9 +122,11 @@ async fn main() {
     // same session registry, and a deploy without a connector key gets none at
     // all (the row then reports the missing key instead of offering a dead link).
     let whatsapp_cipher = SessionCipher::from_env();
-    let whatsapp_sessions = whatsapp_cipher
-        .as_ref()
-        .map(|_| Arc::new(WhatsAppRegistry::new(Arc::new(LiveFactory::from_env()))));
+    let whatsapp_sessions = whatsapp_cipher.as_ref().map(|_| {
+        Arc::new(WhatsAppRegistry::new(Arc::new(
+            LiveFactory::from_env().with_archive(pool.clone()),
+        )))
+    });
     if whatsapp_cipher.is_none() {
         eprintln!(
             "strands: STRANDS_SECRET_KEY is unset or not 32 base64 bytes; \

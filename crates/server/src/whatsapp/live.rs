@@ -32,18 +32,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::DateTime;
+use sqlx::PgPool;
 use strands_core::UserId;
 use uuid::Uuid;
 use whatsapp_rust::pair_code::{PairCodeOptions, PairError};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::store::device::{DevicePropsOverride, default_history_sync_config};
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
+use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 
 use super::bridge::{
     BufferedMessage, ChatSummary, GroupMember, Jid, LinkState, MediaKind, PairingCode,
     SessionFactory, WhatsAppError, WhatsAppSession,
 };
 use super::history;
+use super::store::{self, HistoryChunkSync};
 use crate::auth::identity::BoxFuture;
+use crate::error::AppError;
 
 /// Bound on the in-memory inbox. A phone that syncs years of history at once
 /// must not grow the process without limit; the oldest entries are dropped
@@ -72,6 +77,82 @@ fn pair_refusal_text(error: &PairError) -> String {
         Some(rejection) if rejection.is_throttled() => PAIR_THROTTLED.to_owned(),
         _ => format!("WhatsApp refused the pairing code ({error}): scan the QR code instead"),
     }
+}
+
+/// Existing links were paired with recent-only props.
+const RELINK_FOR_FULL_HISTORY: &str = "this link was paired before full history sync was enabled: re-link your phone once \
+     to request full WhatsApp history";
+
+/// The `win_hybrid` device-props row that asks WhatsApp for a full backfill.
+fn full_sync_device_props() -> DevicePropsOverride {
+    DevicePropsOverride::new()
+        .with_platform_type(PlatformType::UWP)
+        .with_require_full_sync(true)
+        .with_history_sync_config(
+            default_history_sync_config()
+                .with_full_sync_days_limit(365)
+                .with_on_demand_ready(true)
+                .with_complete_on_demand_ready(true),
+        )
+}
+
+/// A pool handle for the durable history archive.
+#[derive(Clone)]
+struct ArchiveSink {
+    pool: PgPool,
+}
+
+/// Map one drained chunk's progress to a persisted sync state and percent.
+fn chunk_sync_status(progress: Option<u32>, failed: Option<&str>) -> (&'static str, i16) {
+    let percent = progress.unwrap_or(0).min(100) as i16;
+    let state = match failed {
+        Some(_) => "error",
+        None if percent >= 100 => "completed",
+        None => "running",
+    };
+    (state, percent)
+}
+
+/// One drained history chunk ready to be archived and counted.
+struct DrainedHistoryChunk<'a> {
+    chats: &'a [ChatSummary],
+    messages: &'a [BufferedMessage],
+    chunk_order: Option<u32>,
+    sync_type: i32,
+    progress: Option<u32>,
+    failed: Option<&'a str>,
+}
+
+async fn persist_history_chunk(
+    sink: &ArchiveSink,
+    user_id: Uuid,
+    chunk: DrainedHistoryChunk<'_>,
+) -> Result<(), AppError> {
+    let DrainedHistoryChunk {
+        chats,
+        messages,
+        chunk_order,
+        sync_type,
+        progress,
+        failed,
+    } = chunk;
+    store::upsert_history_messages(&sink.pool, user_id, messages).await?;
+    store::save_history_chats(&sink.pool, user_id, chats).await?;
+    let (state, percent) = chunk_sync_status(progress, failed);
+    store::record_history_chunk(
+        &sink.pool,
+        user_id,
+        HistoryChunkSync {
+            state,
+            percent,
+            chunk_order: chunk_order.and_then(|order| i32::try_from(order).ok()),
+            sync_type: Some(sync_type),
+            messages: i32::try_from(messages.len()).unwrap_or(i32::MAX),
+            chats: i32::try_from(chats.len()).unwrap_or(i32::MAX),
+            last_error: failed,
+        },
+    )
+    .await
 }
 
 /// State shared with the client's event callbacks.
@@ -619,6 +700,7 @@ impl WhatsAppSession for LiveSession {
 /// Opens [`LiveSession`]s.
 pub struct LiveFactory {
     pair_phone: Option<String>,
+    archive: Option<ArchiveSink>,
 }
 
 impl Default for LiveFactory {
@@ -634,6 +716,7 @@ impl LiveFactory {
             pair_phone: pair_phone
                 .map(|phone| phone.trim().to_owned())
                 .filter(|phone| !phone.is_empty()),
+            archive: None,
         }
     }
 
@@ -641,12 +724,18 @@ impl LiveFactory {
     pub fn from_env() -> Self {
         Self::new(std::env::var("STRANDS_WHATSAPP_PAIR_PHONE").ok())
     }
+
+    /// Install the Postgres pool used to archive drained history chunks.
+    pub fn with_archive(mut self, pool: PgPool) -> Self {
+        self.archive = Some(ArchiveSink { pool });
+        self
+    }
 }
 
 impl SessionFactory for LiveFactory {
     fn open(
         &self,
-        _user_id: UserId,
+        user_id: UserId,
         restore: Option<Vec<u8>>,
     ) -> BoxFuture<'_, Result<Arc<dyn WhatsAppSession>, WhatsAppError>> {
         Box::pin(async move {
@@ -658,6 +747,17 @@ impl SessionFactory for LiveFactory {
                     return Err(error);
                 }
             };
+            if restore.is_some()
+                && let Some(sink) = &self.archive
+                && let Err(error) = store::mark_history_sync_needs_relink(
+                    &sink.pool,
+                    user_id,
+                    RELINK_FOR_FULL_HISTORY,
+                )
+                .await
+            {
+                tracing::warn!(%user_id, ?error, "whatsapp history relink marker failed");
+            }
 
             let shared = Arc::new(Shared::new(LinkState::AwaitingScan {
                 qr: None,
@@ -671,9 +771,11 @@ impl SessionFactory for LiveFactory {
             let logged_out = Arc::clone(&shared);
             let inbox = Arc::clone(&shared);
             let history = Arc::clone(&shared);
+            let archive = self.archive.clone();
 
             let mut builder = Bot::builder()
                 .with_backend(store)
+                .with_device_props(full_sync_device_props())
                 .on_qr_code(move |code, timeout| {
                     let shared = Arc::clone(&qr);
                     async move {
@@ -746,6 +848,7 @@ impl SessionFactory for LiveFactory {
                 // listening for, and owns the ack/transfer itself.
                 .on_event_for(&[EventKind::HistorySync], move |event, _client| {
                     let shared = Arc::clone(&history);
+                    let archive = archive.clone();
                     async move {
                         let Event::HistorySync(sync) = &*event else {
                             return;
@@ -774,7 +877,44 @@ impl SessionFactory for LiveFactory {
                         let failed = chunk.failed.take();
                         let (counted, skipped, rejected) =
                             (chunk.counted, chunk.skipped, chunk.rejected);
+                        let chats_for_archive = chunk.chats.clone();
+                        let messages_for_archive = chunk.messages.clone();
                         let cached = shared.merge(chunk);
+                        if let Some(sink) = &archive
+                            && let Err(error) = persist_history_chunk(
+                                sink,
+                                user_id,
+                                DrainedHistoryChunk {
+                                    chats: &chats_for_archive,
+                                    messages: &messages_for_archive,
+                                    chunk_order: order,
+                                    sync_type,
+                                    progress,
+                                    failed: failed.as_deref(),
+                                },
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                %user_id,
+                                chunk_order = order,
+                                ?error,
+                                "whatsapp history archive write failed"
+                            );
+                            if let Err(nested) = store::record_history_sync_error(
+                                &sink.pool,
+                                user_id,
+                                &format!("{error:?}"),
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    %user_id,
+                                    ?nested,
+                                    "whatsapp history sync error could not be recorded"
+                                );
+                            }
+                        }
                         // One line per chunk: what arrived, what the library
                         // skipped, what this server refused, and what the
                         // bounded inbox kept or evicted.
@@ -1182,6 +1322,34 @@ mod tests {
         assert!(
             !session.files.dir.exists(),
             "parking removes the private session file"
+        );
+    }
+
+    #[test]
+    fn full_sync_device_props_request_the_win_hybrid_row() {
+        let props = full_sync_device_props();
+
+        assert!(matches!(props.platform_type, Some(PlatformType::UWP)));
+        assert_eq!(props.require_full_sync, Some(true));
+        let config = props
+            .history_sync_config
+            .as_ref()
+            .expect("history sync config is set");
+        assert_eq!(config.full_sync_days_limit, Some(365));
+        assert_eq!(config.on_demand_ready, Some(true));
+        assert_eq!(config.complete_on_demand_ready, Some(true));
+    }
+
+    #[test]
+    fn chunk_sync_status_maps_progress_and_failure() {
+        assert_eq!(chunk_sync_status(Some(42), None), ("running", 42));
+        assert_eq!(chunk_sync_status(None, None), ("running", 0));
+        assert_eq!(chunk_sync_status(Some(100), None), ("completed", 100));
+        assert_eq!(chunk_sync_status(Some(150), None), ("completed", 100));
+        assert_eq!(
+            chunk_sync_status(Some(100), Some("decode failed")),
+            ("error", 100),
+            "a failed chunk is an error even at 100 percent"
         );
     }
 }

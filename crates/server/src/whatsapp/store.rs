@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use strands_api_types::WhatsAppChatMember;
 use strands_core::{Note, Source};
 use uuid::Uuid;
@@ -18,7 +18,7 @@ use crate::error::AppError;
 use crate::ingest::{FALLBACK_TAG_NAME, TagIndex, load_tag_names};
 use crate::secrets::{CURRENT_KEY_VERSION, Opened, SecretError, SecretKey};
 use crate::tagging::{TagItem, Tagger, assign_batches};
-use crate::whatsapp::bridge::{AllowList, ChatSummary, Jid};
+use crate::whatsapp::bridge::{AllowList, BufferedMessage, ChatSummary, Jid, MediaKind};
 use crate::whatsapp::identity::RosterEntry;
 
 /// The `connectors.kind` this module owns.
@@ -525,6 +525,291 @@ pub async fn save_roster(
     .fetch_one(pool)
     .await?;
     Ok(fetched_at)
+}
+
+/// Persisted history-sync progress, one row per user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySyncRow {
+    pub state: String,
+    pub percent: i16,
+    pub chunk_order: Option<i32>,
+    pub sync_type: Option<i32>,
+    pub messages_received: i32,
+    pub chats_received: i32,
+    pub last_error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for HistorySyncRow {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_owned(),
+            percent: 0,
+            chunk_order: None,
+            sync_type: None,
+            messages_received: 0,
+            chats_received: 0,
+            last_error: None,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+/// One drained chunk's progress update.
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryChunkSync<'a> {
+    pub state: &'a str,
+    pub percent: i16,
+    pub chunk_order: Option<i32>,
+    pub sync_type: Option<i32>,
+    pub messages: i32,
+    pub chats: i32,
+    pub last_error: Option<&'a str>,
+}
+
+/// Read the user's history-sync row, or `None` when no sync was recorded yet.
+pub async fn history_sync(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<HistorySyncRow>, AppError> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            i16,
+            Option<i32>,
+            Option<i32>,
+            i32,
+            i32,
+            Option<String>,
+            DateTime<Utc>,
+        ),
+    >(
+        "SELECT state, percent, chunk_order, sync_type, messages_received, chats_received, \
+                last_error, updated_at \
+         FROM whatsapp_history_sync WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(
+            state,
+            percent,
+            chunk_order,
+            sync_type,
+            messages_received,
+            chats_received,
+            last_error,
+            updated_at,
+        )| HistorySyncRow {
+            state,
+            percent,
+            chunk_order,
+            sync_type,
+            messages_received,
+            chats_received,
+            last_error,
+            updated_at,
+        },
+    ))
+}
+
+/// Mark a reclaimed link as needing a fresh pairing before full history can sync.
+pub async fn mark_history_sync_needs_relink(
+    pool: &PgPool,
+    user_id: Uuid,
+    message: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO whatsapp_history_sync (user_id, state, percent, last_error, updated_at) \
+         VALUES ($1, 'idle', 0, $2, now()) \
+         ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(message)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Record one drained chunk in the user's history-sync progress row.
+pub async fn record_history_chunk(
+    pool: &PgPool,
+    user_id: Uuid,
+    update: HistoryChunkSync<'_>,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO whatsapp_history_sync \
+            (user_id, state, percent, chunk_order, sync_type, messages_received, \
+             chats_received, last_error, started_at, completed_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), \
+                 CASE WHEN $2 = 'completed' THEN now() ELSE NULL END, now()) \
+         ON CONFLICT (user_id) DO UPDATE SET \
+           state = EXCLUDED.state, \
+           percent = EXCLUDED.percent, \
+           chunk_order = COALESCE(EXCLUDED.chunk_order, whatsapp_history_sync.chunk_order), \
+           sync_type = COALESCE(EXCLUDED.sync_type, whatsapp_history_sync.sync_type), \
+           messages_received = CASE \
+             WHEN whatsapp_history_sync.state = 'running' \
+             THEN whatsapp_history_sync.messages_received + EXCLUDED.messages_received \
+             ELSE EXCLUDED.messages_received END, \
+           chats_received = CASE \
+             WHEN whatsapp_history_sync.state = 'running' \
+             THEN whatsapp_history_sync.chats_received + EXCLUDED.chats_received \
+             ELSE EXCLUDED.chats_received END, \
+           last_error = EXCLUDED.last_error, \
+           started_at = CASE \
+             WHEN whatsapp_history_sync.state = 'running' \
+             THEN COALESCE(whatsapp_history_sync.started_at, now()) ELSE now() END, \
+           completed_at = CASE \
+             WHEN EXCLUDED.state = 'completed' THEN now() \
+             WHEN whatsapp_history_sync.state = 'running' THEN whatsapp_history_sync.completed_at \
+             ELSE NULL END, \
+           updated_at = now()",
+    )
+    .bind(user_id)
+    .bind(update.state)
+    .bind(update.percent)
+    .bind(update.chunk_order)
+    .bind(update.sync_type)
+    .bind(update.messages)
+    .bind(update.chats)
+    .bind(update.last_error)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Record an archive write failure without disturbing earlier counts.
+pub async fn record_history_sync_error(
+    pool: &PgPool,
+    user_id: Uuid,
+    message: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO whatsapp_history_sync (user_id, state, percent, last_error, updated_at) \
+         VALUES ($1, 'error', 0, $2, now()) \
+         ON CONFLICT (user_id) DO UPDATE SET \
+           state = 'error', last_error = EXCLUDED.last_error, updated_at = now()",
+    )
+    .bind(user_id)
+    .bind(message)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Upsert drained history messages into the durable archive.
+pub async fn upsert_history_messages(
+    pool: &PgPool,
+    user_id: Uuid,
+    messages: &[BufferedMessage],
+) -> Result<(), AppError> {
+    for chunk in messages.chunks(1_000) {
+        let mut query = QueryBuilder::<Postgres>::new(
+            "INSERT INTO whatsapp_history_messages \
+                (user_id, chat_jid, message_id, sent_at, from_me, sender, body, media_kind) ",
+        );
+        query.push_values(chunk, |mut row, message| {
+            row.push_bind(user_id)
+                .push_bind(message.jid.as_str())
+                .push_bind(&message.message_id)
+                .push_bind(message.sent_at)
+                .push_bind(message.from_me)
+                .push_bind(&message.sender)
+                .push_bind(&message.body)
+                .push_bind(message.media.map(MediaKind::as_str));
+        });
+        query.push(
+            " ON CONFLICT (user_id, chat_jid, message_id) DO UPDATE SET \
+                sent_at = EXCLUDED.sent_at, from_me = EXCLUDED.from_me, \
+                sender = EXCLUDED.sender, body = EXCLUDED.body, \
+                media_kind = EXCLUDED.media_kind, updated_at = now()",
+        );
+        query.build().execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// Persist chat metadata learned from history sync without deleting older chats.
+pub async fn save_history_chats(
+    pool: &PgPool,
+    user_id: Uuid,
+    chats: &[ChatSummary],
+) -> Result<(), AppError> {
+    for chat in chats {
+        upsert_chat(pool, user_id, chat).await?;
+    }
+    Ok(())
+}
+
+/// Load archived messages for every alias JID of one chat identity.
+pub async fn history_messages_for_jids(
+    pool: &PgPool,
+    user_id: Uuid,
+    jids: &[String],
+) -> Result<Vec<BufferedMessage>, AppError> {
+    if jids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            DateTime<Utc>,
+            bool,
+            Option<String>,
+            String,
+            Option<String>,
+        ),
+    >(
+        "SELECT chat_jid, message_id, sent_at, from_me, sender, body, media_kind \
+         FROM whatsapp_history_messages \
+         WHERE user_id = $1 AND chat_jid = ANY($2) \
+         ORDER BY sent_at, message_id",
+    )
+    .bind(user_id)
+    .bind(jids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut messages = Vec::with_capacity(rows.len());
+    for (chat_jid, message_id, sent_at, from_me, sender, body, media_kind) in rows {
+        let Ok(jid) = Jid::parse(&chat_jid) else {
+            continue;
+        };
+        messages.push(BufferedMessage {
+            jid,
+            message_id,
+            sent_at,
+            from_me,
+            sender,
+            body,
+            media: media_kind.as_deref().and_then(MediaKind::parse),
+        });
+    }
+    Ok(messages)
+}
+
+/// Archived distinct message ids per chat JID, from one aggregate query.
+pub async fn archived_messages(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<HashMap<String, HashSet<String>>, AppError> {
+    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT chat_jid, array_agg(message_id) AS message_ids \
+         FROM whatsapp_history_messages \
+         WHERE user_id = $1 GROUP BY chat_jid",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(jid, ids)| (jid, ids.into_iter().collect()))
+        .collect())
 }
 
 /// Imported distinct message ids per chat JID, from one aggregate query.

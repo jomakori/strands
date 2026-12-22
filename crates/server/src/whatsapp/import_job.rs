@@ -3,7 +3,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use strands_core::{JobIssueLevel, JobPhase, JobPhaseState};
 use uuid::Uuid;
 
@@ -11,7 +13,7 @@ use crate::app::AppState;
 use crate::connectors::jobs;
 use crate::error::AppError;
 
-use super::bridge::{AllowList, Jid, WhatsAppSession, select};
+use super::bridge::{AllowList, BufferedMessage, Jid, WhatsAppSession, select};
 use super::store::StoredChat;
 
 /// Run one WhatsApp import job to a terminal state, keeping every note already
@@ -82,6 +84,7 @@ async fn drive(
             return Ok(());
         }
     };
+    wait_for_history_sync(state, job_id, user_id).await?;
     jobs::set_phase(
         &state.pool,
         job_id,
@@ -212,7 +215,37 @@ async fn drive(
                 allowed.insert(jid);
             }
         }
-        let selection = select(buffered.iter().cloned(), &allowed);
+        let selection =
+            match super::store::history_messages_for_jids(&state.pool, user_id, &identity.aliases)
+                .await
+            {
+                Ok(archived) => select(merge_archived(archived, &buffered, &allowed), &allowed),
+                Err(error) => {
+                    let message =
+                        safe_error(&error, "could not read archived messages for this chat");
+                    jobs::record_issue(
+                        &state.pool,
+                        job_id,
+                        user_id,
+                        JobIssueLevel::Error,
+                        &message,
+                        Some(item_key),
+                    )
+                    .await?;
+                    done += 1;
+                    jobs::set_import_progress(
+                        &state.pool,
+                        job_id,
+                        user_id,
+                        done,
+                        imported,
+                        notes_imported,
+                        notes_media_skipped,
+                    )
+                    .await?;
+                    continue;
+                }
+            };
         let batches: Vec<(StoredChat, Vec<super::bridge::BufferedMessage>)> = selection
             .allowed
             .into_iter()
@@ -374,6 +407,135 @@ async fn drive(
     Ok(())
 }
 
+/// Merge archived messages ahead of the live buffer, deduped by id and allowlist-filtered.
+fn merge_archived(
+    archived: Vec<BufferedMessage>,
+    buffered: &[BufferedMessage],
+    allowed: &AllowList,
+) -> Vec<BufferedMessage> {
+    let mut seen = HashSet::new();
+    archived
+        .into_iter()
+        .chain(buffered.iter().cloned())
+        .filter(|message| allowed.permits(&message.jid))
+        .filter(|message| seen.insert(message.message_id.clone()))
+        .collect()
+}
+
+async fn wait_for_history_sync(
+    state: &AppState,
+    job_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    const POLL: Duration = Duration::from_millis(500);
+    const STALE_SECONDS: i64 = 120;
+    const MAX_WAIT: Duration = Duration::from_secs(30 * 60);
+    let started = Instant::now();
+
+    loop {
+        if jobs::is_cancelled(&state.pool, job_id, user_id).await? {
+            return Ok(());
+        }
+        let Some(row) = super::store::history_sync(&state.pool, user_id).await? else {
+            jobs::set_phase_progress(&state.pool, job_id, user_id, JobPhase::Connect, 100, 100)
+                .await?;
+            return Ok(());
+        };
+        match row.state.as_str() {
+            "running" => {
+                let stale = Utc::now()
+                    .signed_duration_since(row.updated_at)
+                    .num_seconds()
+                    > STALE_SECONDS;
+                if stale || started.elapsed() > MAX_WAIT {
+                    let message = if stale {
+                        "WhatsApp history sync stalled — importing the history received so far"
+                    } else {
+                        "WhatsApp history sync is still running — importing the history received so far"
+                    };
+                    let _ = super::store::record_history_sync_error(&state.pool, user_id, message)
+                        .await;
+                    jobs::record_issue(
+                        &state.pool,
+                        job_id,
+                        user_id,
+                        JobIssueLevel::Warn,
+                        message,
+                        None,
+                    )
+                    .await?;
+                    jobs::set_phase_progress(
+                        &state.pool,
+                        job_id,
+                        user_id,
+                        JobPhase::Connect,
+                        i32::from(row.percent.clamp(0, 100)),
+                        100,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                jobs::set_phase_progress(
+                    &state.pool,
+                    job_id,
+                    user_id,
+                    JobPhase::Connect,
+                    i32::from(row.percent.clamp(0, 100)),
+                    100,
+                )
+                .await?;
+                tokio::time::sleep(POLL).await;
+            }
+            "completed" => {
+                jobs::set_phase_progress(&state.pool, job_id, user_id, JobPhase::Connect, 100, 100)
+                    .await?;
+                return Ok(());
+            }
+            "error" => {
+                let message = row.last_error.unwrap_or_else(|| {
+                    "WhatsApp history sync failed — importing the history received so far"
+                        .to_owned()
+                });
+                jobs::record_issue(
+                    &state.pool,
+                    job_id,
+                    user_id,
+                    JobIssueLevel::Warn,
+                    &message,
+                    None,
+                )
+                .await?;
+                jobs::set_phase_progress(
+                    &state.pool,
+                    job_id,
+                    user_id,
+                    JobPhase::Connect,
+                    i32::from(row.percent.clamp(0, 100)),
+                    100,
+                )
+                .await?;
+                return Ok(());
+            }
+            _ => {
+                if let Some(message) = row.last_error {
+                    jobs::record_issue(
+                        &state.pool,
+                        job_id,
+                        user_id,
+                        JobIssueLevel::Warn,
+                        &message,
+                        None,
+                    )
+                    .await?;
+                }
+                jobs::set_phase_progress(&state.pool, job_id, user_id, JobPhase::Connect, 100, 100)
+                    .await?;
+                return Ok(());
+            }
+        }
+    }
+}
+
 async fn connect(state: &AppState, user_id: Uuid) -> Result<Arc<dyn WhatsAppSession>, String> {
     let row = super::store::connector(&state.pool, user_id)
         .await
@@ -460,5 +622,70 @@ fn safe_error(error: &AppError, fallback: &str) -> String {
         AppError::BadRequest(message) | AppError::Unavailable(message) => message.clone(),
         AppError::Internal { .. } => fallback.to_owned(),
         _ => fallback.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn jid(raw: &str) -> Jid {
+        Jid::parse(raw).expect("test jid parses")
+    }
+
+    fn message(chat_jid: &str, id: &str) -> BufferedMessage {
+        BufferedMessage {
+            jid: jid(chat_jid),
+            message_id: id.to_owned(),
+            sent_at: Utc::now(),
+            from_me: false,
+            sender: None,
+            body: "x".to_owned(),
+            media: None,
+        }
+    }
+
+    #[test]
+    fn archived_messages_merge_dedupe_and_respect_allowlist() {
+        let chat = jid("15550100@s.whatsapp.net");
+        let other = jid("15550200@s.whatsapp.net");
+        let allowed = AllowList::parse(["15550100@s.whatsapp.net"]).expect("allowlist parses");
+        let archived = vec![
+            message("15550100@s.whatsapp.net", "M1"),
+            message("15550100@s.whatsapp.net", "M2"),
+            message("15550200@s.whatsapp.net", "X1"),
+        ];
+        let buffered = vec![
+            message("15550100@s.whatsapp.net", "M2"),
+            message("15550100@s.whatsapp.net", "M3"),
+            message("15550200@s.whatsapp.net", "X2"),
+        ];
+
+        let merged = merge_archived(archived, &buffered, &allowed);
+
+        assert_eq!(
+            merged
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["M1", "M2", "M3"],
+            "archived wins over the duplicate buffer copy, non-allowlisted dropped"
+        );
+        assert!(merged.iter().all(|m| m.jid == chat && m.jid != other));
+    }
+
+    #[test]
+    fn archived_messages_import_without_live_buffer() {
+        let allowed = AllowList::parse(["15550100@s.whatsapp.net"]).expect("allowlist parses");
+        let archived = vec![
+            message("15550100@s.whatsapp.net", "OLD1"),
+            message("15550100@s.whatsapp.net", "OLD2"),
+        ];
+
+        let merged = merge_archived(archived, &[], &allowed);
+
+        assert_eq!(merged.len(), 2);
+        assert!(!merged.is_empty(), "history imports from the archive alone");
     }
 }

@@ -23,9 +23,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use strands_api_types::{
     ImportJobAccepted, WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist,
-    WhatsAppChatIdentity, WhatsAppEnrichment, WhatsAppImportReport, WhatsAppLinkState,
-    WhatsAppMembers, WhatsAppMembersRequest, WhatsAppMembersState, WhatsAppPairRequest,
-    WhatsAppStatus,
+    WhatsAppChatIdentity, WhatsAppEnrichment, WhatsAppHistorySync, WhatsAppImportReport,
+    WhatsAppLinkState, WhatsAppMembers, WhatsAppMembersRequest, WhatsAppMembersState,
+    WhatsAppPairRequest, WhatsAppStatus,
 };
 use strands_core::UserId;
 use uuid::Uuid;
@@ -661,7 +661,8 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
         chat.buffered_messages = waiting;
     }
     let imported = store::imported_messages(&state.pool, user_id).await?;
-    identity::apply_message_counts(&mut chats, &imported, &buffered);
+    let archived = store::archived_messages(&state.pool, user_id).await?;
+    identity::apply_message_counts(&mut chats, &imported, &buffered, &archived);
     let pending = identity::pending_resolution(&directory, &aliases);
     let mut last_error = row.last_error.clone();
     // A stored "connected" with no live session means the process that held the
@@ -704,6 +705,16 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
         pending,
         running: state.whatsapp_refresher.is_running(user_id),
     };
+    let sync = store::history_sync(&state.pool, user_id)
+        .await?
+        .unwrap_or_default();
+    let history_sync = WhatsAppHistorySync {
+        state: sync.state,
+        percent: sync.percent.clamp(0, 100) as u8,
+        messages_received: sync.messages_received.max(0) as usize,
+        chats_received: sync.chats_received.max(0) as usize,
+        last_error: sync.last_error,
+    };
 
     Ok(WhatsAppStatus {
         state: link_state(state_snapshot),
@@ -713,6 +724,7 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
         last_sync_at: row.last_sync_at,
         last_error,
         enrichment,
+        history_sync,
     })
 }
 
