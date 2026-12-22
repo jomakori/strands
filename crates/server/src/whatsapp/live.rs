@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,9 +38,11 @@ use strands_core::UserId;
 use uuid::Uuid;
 use whatsapp_rust::pair_code::{PairCodeOptions, PairError};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::wacore::store::device::{DevicePropsOverride, default_history_sync_config};
+use whatsapp_rust::wacore::store::device::{Device, DevicePropsOverride, default_history_sync_config};
+use whatsapp_rust::wacore::store::traits::DeviceStore;
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
 use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
+use whatsapp_rust::waproto::whatsapp::message::peer_data_operation_request_response_message::peer_data_operation_result::FullHistorySyncOnDemandResponseCode;
 
 use super::bridge::{
     BufferedMessage, ChatSummary, GroupMember, Jid, LinkState, MediaKind, PairingCode,
@@ -80,8 +83,72 @@ fn pair_refusal_text(error: &PairError) -> String {
 }
 
 /// Existing links were paired with recent-only props.
-const RELINK_FOR_FULL_HISTORY: &str = "this link was paired before full history sync was enabled: re-link your phone once \
-     to request full WhatsApp history";
+fn is_relink_marker(row: &store::HistorySyncRow) -> bool {
+    row.state == "idle"
+        && row
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("re-link"))
+}
+
+/// A restored link needs an on-demand request when its stored device props are
+/// not the full-sync row, or when an earlier build left the legacy relink marker.
+fn needs_full_history_recovery(restored: bool, props_ready: bool, relink_marker: bool) -> bool {
+    restored && (!props_ready || relink_marker)
+}
+
+/// Whether the stored device props advertise the full-history on-demand row.
+fn has_full_history_props(device: &Device) -> bool {
+    device.device_props.require_full_sync == Some(true)
+        && device
+            .device_props
+            .history_sync_config
+            .as_option()
+            .and_then(|config| config.on_demand_ready)
+            .unwrap_or(false)
+}
+
+/// One request per restored session; connection retries must not loop.
+#[derive(Default)]
+struct HistoryRecoveryGate(AtomicBool);
+
+impl HistoryRecoveryGate {
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// The primary's answer to a full-history on-demand request, in picker words.
+fn history_response_error(
+    code: Option<FullHistorySyncOnDemandResponseCode>,
+) -> Option<&'static str> {
+    use FullHistorySyncOnDemandResponseCode as Code;
+    match code {
+        Some(Code::REQUEST_SUCCESS) => None,
+        Some(Code::REQUEST_TIME_EXPIRED) => Some(
+            "WhatsApp's full history request expired before the phone answered; retrying on the next reconnect",
+        ),
+        Some(Code::DECLINED_SHARING_HISTORY) => Some(
+            "the phone declined to share full history — enable history sharing in WhatsApp on the phone",
+        ),
+        Some(Code::GENERIC_ERROR) => {
+            Some("WhatsApp could not prepare the full history from the phone")
+        }
+        Some(Code::ERROR_REQUEST_ON_NON_SMB_PRIMARY) => Some(
+            "the primary phone cannot serve full history on demand because it is not an SMB primary",
+        ),
+        Some(Code::ERROR_HOSTED_DEVICE_NOT_CONNECTED) => Some(
+            "the phone is not connected to WhatsApp, so it could not answer the full history request",
+        ),
+        Some(Code::ERROR_HOSTED_DEVICE_LOGIN_TIME_NOT_SET) => Some(
+            "the phone has not set its WhatsApp login time, so it could not answer the full history request",
+        ),
+        Some(Code::ERROR_MULTI_PROVIDER_NOT_CONFIGURED) => {
+            Some("the phone's multi-provider setup is not configured for full history sharing")
+        }
+        None | Some(_) => Some("WhatsApp returned an unknown response to the full history request"),
+    }
+}
 
 /// The `win_hybrid` device-props row that asks WhatsApp for a full backfill.
 fn full_sync_device_props() -> DevicePropsOverride {
@@ -697,6 +764,54 @@ impl WhatsAppSession for LiveSession {
     }
 }
 
+/// Record a server-side full-history request failure in the picker state.
+async fn record_history_request_error(
+    archive: Option<&ArchiveSink>,
+    user_id: UserId,
+    message: &str,
+) {
+    let Some(sink) = archive else {
+        return;
+    };
+    if let Err(error) = store::record_history_sync_error(&sink.pool, user_id, message).await {
+        tracing::warn!(
+            %user_id,
+            ?error,
+            "whatsapp history request error could not be recorded"
+        );
+    }
+}
+
+/// Ask the primary phone for full history without disconnecting the link.
+async fn request_full_history(
+    client: &Arc<Client>,
+    archive: Option<&ArchiveSink>,
+    user_id: UserId,
+) {
+    if let Some(sink) = archive
+        && let Err(error) = store::begin_history_sync_request(&sink.pool, user_id).await
+    {
+        tracing::warn!(
+            %user_id,
+            ?error,
+            "whatsapp history request state could not be started"
+        );
+    }
+    match client.request_full_history_sync(None, None).await {
+        Ok(request_id) => tracing::info!(
+            %user_id,
+            request_id = request_id.as_str(),
+            "whatsapp full history sync requested"
+        ),
+        Err(error) => {
+            let message =
+                format!("could not request full WhatsApp history from the phone: {error}");
+            tracing::warn!(%user_id, %error, "whatsapp full history sync request failed");
+            record_history_request_error(archive, user_id, &message).await;
+        }
+    }
+}
+
 /// Opens [`LiveSession`]s.
 pub struct LiveFactory {
     pair_phone: Option<String>,
@@ -747,16 +862,33 @@ impl SessionFactory for LiveFactory {
                     return Err(error);
                 }
             };
-            if restore.is_some()
+            let props_ready = match DeviceStore::load(&store).await {
+                Ok(Some(device)) => has_full_history_props(&device),
+                Ok(None) => false,
+                Err(error) => {
+                    tracing::warn!(%user_id, ?error, "whatsapp stored device props could not be read");
+                    false
+                }
+            };
+            let relink_marker = match &self.archive {
+                Some(sink) => match store::history_sync(&sink.pool, user_id).await {
+                    Ok(Some(row)) => is_relink_marker(&row),
+                    Ok(None) => false,
+                    Err(error) => {
+                        tracing::warn!(%user_id, ?error, "whatsapp history sync state could not be read");
+                        false
+                    }
+                },
+                None => false,
+            };
+            let needs_recovery =
+                needs_full_history_recovery(restore.is_some(), props_ready, relink_marker);
+            if relink_marker
                 && let Some(sink) = &self.archive
-                && let Err(error) = store::mark_history_sync_needs_relink(
-                    &sink.pool,
-                    user_id,
-                    RELINK_FOR_FULL_HISTORY,
-                )
-                .await
+                && let Err(error) =
+                    store::clear_history_sync_relink_marker(&sink.pool, user_id).await
             {
-                tracing::warn!(%user_id, ?error, "whatsapp history relink marker failed");
+                tracing::warn!(%user_id, ?error, "whatsapp history relink marker could not be cleared");
             }
 
             let shared = Arc::new(Shared::new(LinkState::AwaitingScan {
@@ -772,6 +904,9 @@ impl SessionFactory for LiveFactory {
             let inbox = Arc::clone(&shared);
             let history = Arc::clone(&shared);
             let archive = self.archive.clone();
+            let connected_archive = archive.clone();
+            let response_archive = archive.clone();
+            let recovery_gate = Arc::new(HistoryRecoveryGate::default());
 
             let mut builder = Bot::builder()
                 .with_backend(store)
@@ -817,11 +952,16 @@ impl SessionFactory for LiveFactory {
                         shared.record_refusal(message);
                     }
                 })
-                .on_connected(move |_client| {
+                .on_connected(move |client| {
                     let shared = Arc::clone(&connected);
+                    let archive = connected_archive.clone();
+                    let gate = Arc::clone(&recovery_gate);
                     async move {
                         shared.clear_refusal();
-                        shared.mutate(LinkState::on_paired)
+                        shared.mutate(LinkState::on_paired);
+                        if needs_recovery && gate.claim() {
+                            request_full_history(&client, archive.as_ref(), user_id).await;
+                        }
                     }
                 })
                 .on_logged_out(move |_info| {
@@ -846,6 +986,34 @@ impl SessionFactory for LiveFactory {
                 // message. Registering this handler is also what makes the
                 // library keep the blob at all: it drops a chunk nobody is
                 // listening for, and owns the ack/transfer itself.
+                .on_event_for(
+                    &[EventKind::FullHistorySyncOnDemandResponse],
+                    move |event, _client| {
+                        let archive = response_archive.clone();
+                        async move {
+                            let Event::FullHistorySyncOnDemandResponse(response) = &*event else {
+                                return;
+                            };
+                            if let Some(message) = history_response_error(response.response_code) {
+                                tracing::warn!(
+                                    %user_id,
+                                    request_id = ?response.request_id,
+                                    stanza_id = ?response.stanza_id,
+                                    code = ?response.response_code,
+                                    "whatsapp full history sync request refused"
+                                );
+                                record_history_request_error(archive.as_ref(), user_id, message)
+                                    .await;
+                            } else {
+                                tracing::info!(
+                                    %user_id,
+                                    request_id = ?response.request_id,
+                                    "whatsapp full history sync request accepted"
+                                );
+                            }
+                        }
+                    },
+                )
                 .on_event_for(&[EventKind::HistorySync], move |event, _client| {
                     let shared = Arc::clone(&history);
                     let archive = archive.clone();
@@ -1338,6 +1506,80 @@ mod tests {
         assert_eq!(config.full_sync_days_limit, Some(365));
         assert_eq!(config.on_demand_ready, Some(true));
         assert_eq!(config.complete_on_demand_ready, Some(true));
+    }
+
+    #[test]
+    fn restored_links_need_recovery_only_when_props_or_marker_are_stale() {
+        assert!(needs_full_history_recovery(true, false, false));
+        assert!(needs_full_history_recovery(true, true, true));
+        assert!(!needs_full_history_recovery(true, true, false));
+        assert!(!needs_full_history_recovery(false, false, true));
+        assert!(!needs_full_history_recovery(false, true, false));
+    }
+
+    #[test]
+    fn stored_device_props_must_advertise_on_demand_full_history() {
+        let mut device = Device::new();
+        assert!(!has_full_history_props(&device));
+
+        device.set_device_props(full_sync_device_props());
+        assert!(has_full_history_props(&device));
+
+        device.set_device_props(full_sync_device_props().with_require_full_sync(false));
+        assert!(!has_full_history_props(&device));
+    }
+
+    #[test]
+    fn legacy_relink_marker_is_detected_only_in_idle_state() {
+        let marker = store::HistorySyncRow {
+            state: "idle".to_owned(),
+            last_error: Some(
+                "this link was paired before full history sync was enabled: re-link your phone once \
+                 to request full WhatsApp history"
+                    .to_owned(),
+            ),
+            ..store::HistorySyncRow::default()
+        };
+        assert!(is_relink_marker(&marker));
+        assert!(!is_relink_marker(&store::HistorySyncRow::default()));
+
+        let running = store::HistorySyncRow {
+            state: "running".to_owned(),
+            ..marker
+        };
+        assert!(!is_relink_marker(&running));
+    }
+
+    #[test]
+    fn history_recovery_gate_claims_a_single_request() {
+        let gate = HistoryRecoveryGate::default();
+        assert!(gate.claim());
+        assert!(!gate.claim(), "reconnects must not send a second request");
+    }
+
+    #[test]
+    fn history_response_codes_map_to_picker_errors() {
+        use FullHistorySyncOnDemandResponseCode as Code;
+
+        assert_eq!(history_response_error(Some(Code::REQUEST_SUCCESS)), None);
+        let non_smb =
+            history_response_error(Some(Code::ERROR_REQUEST_ON_NON_SMB_PRIMARY)).expect("error");
+        assert!(non_smb.contains("not an SMB primary"), "{non_smb}");
+        assert!(
+            history_response_error(Some(Code::REQUEST_TIME_EXPIRED))
+                .expect("error")
+                .contains("expired")
+        );
+        assert!(
+            history_response_error(Some(Code::DECLINED_SHARING_HISTORY))
+                .expect("error")
+                .contains("declined")
+        );
+        assert!(
+            history_response_error(None)
+                .expect("error")
+                .contains("unknown response")
+        );
     }
 
     #[test]
