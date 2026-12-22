@@ -148,6 +148,29 @@ pub struct WhatsAppEnrichment {
     pub running: bool,
 }
 
+/// Persistent WhatsApp history-sync progress, as the picker and import job see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppHistorySync {
+    /// `idle`, `running`, `completed` or `error`.
+    pub state: String,
+    pub percent: u8,
+    pub messages_received: usize,
+    pub chats_received: usize,
+    pub last_error: Option<String>,
+}
+
+impl Default for WhatsAppHistorySync {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_owned(),
+            percent: 0,
+            messages_received: 0,
+            chats_received: 0,
+            last_error: None,
+        }
+    }
+}
+
 /// `GET /api/v1/whatsapp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhatsAppStatus {
@@ -159,6 +182,8 @@ pub struct WhatsAppStatus {
     pub last_sync_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub enrichment: WhatsAppEnrichment,
+    #[serde(default)]
+    pub history_sync: WhatsAppHistorySync,
 }
 
 /// `POST /api/v1/whatsapp/chats`: add a chat before the phone has reported it.
@@ -296,6 +321,13 @@ mod tests {
             enrichment: WhatsAppEnrichment {
                 pending: 2,
                 running: false,
+            },
+            history_sync: WhatsAppHistorySync {
+                state: "running".to_owned(),
+                percent: 42,
+                messages_received: 17,
+                chats_received: 3,
+                last_error: None,
             },
         };
         let json = serde_json::to_string(&status).expect("serialize");

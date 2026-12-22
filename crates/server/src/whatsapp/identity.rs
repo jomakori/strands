@@ -139,6 +139,7 @@ pub fn apply_message_counts(
     chats: &mut [WhatsAppChatIdentity],
     imported: &HashMap<String, HashSet<String>>,
     buffered: &[BufferedMessage],
+    archived: &HashMap<String, HashSet<String>>,
 ) {
     for chat in chats {
         let (imported_count, pending_count) = {
@@ -149,10 +150,17 @@ pub fn apply_message_counts(
                 .filter_map(|alias| imported.get(alias))
                 .flat_map(|ids| ids.iter().map(String::as_str))
                 .collect();
-            let pending_ids: HashSet<&str> = buffered
+            let archived_ids = chat
+                .aliases
+                .iter()
+                .filter_map(|alias| archived.get(alias))
+                .flat_map(|ids| ids.iter().map(String::as_str));
+            let buffered_ids = buffered
                 .iter()
                 .filter(|message| aliases.contains(message.jid.as_str()))
-                .map(|message| message.message_id.as_str())
+                .map(|message| message.message_id.as_str());
+            let pending_ids: HashSet<&str> = archived_ids
+                .chain(buffered_ids)
                 .filter(|id| !imported_ids.contains(id))
                 .collect();
             (imported_ids.len(), pending_ids.len())
@@ -681,7 +689,7 @@ mod tests {
             jid("15551234567@s.whatsapp.net"),
         )];
         let mut identities = merge_identities(&chats, &aliases, &HashMap::new());
-        let imported = HashMap::from([
+        let mut imported = HashMap::from([
             (
                 "15551234567@s.whatsapp.net".to_owned(),
                 HashSet::from(["M1".to_owned(), "M2".to_owned()]),
@@ -698,11 +706,38 @@ mod tests {
             buffered_message("15559999999@s.whatsapp.net", "M9"),
         ];
 
-        apply_message_counts(&mut identities, &imported, &buffered);
+        let archived = HashMap::from([
+            (
+                "12345@lid".to_owned(),
+                HashSet::from(["M4".to_owned(), "M5".to_owned()]),
+            ),
+            (
+                "15551234567@s.whatsapp.net".to_owned(),
+                HashSet::from(["M5".to_owned(), "M6".to_owned()]),
+            ),
+        ]);
+
+        apply_message_counts(&mut identities, &imported, &buffered, &archived);
 
         let messages = &identities[0].messages;
         assert_eq!(messages.imported, 3);
-        assert_eq!(messages.pending, 1);
-        assert_eq!(messages.total, 4);
+        assert_eq!(messages.pending, 3, "M4, M5 and M6 deduped across aliases");
+        assert_eq!(messages.total, 6);
+
+        for (alias, id) in [
+            ("15551234567@s.whatsapp.net", "M4"),
+            ("15551234567@s.whatsapp.net", "M5"),
+            ("15551234567@s.whatsapp.net", "M6"),
+        ] {
+            imported
+                .entry(alias.to_owned())
+                .or_default()
+                .insert(id.to_owned());
+        }
+        apply_message_counts(&mut identities, &imported, &buffered, &archived);
+        let messages = &identities[0].messages;
+        assert_eq!(messages.imported, 6, "archived ids moved to imported");
+        assert_eq!(messages.pending, 0);
+        assert_eq!(messages.total, 6);
     }
 }

@@ -3093,10 +3093,48 @@ button {
 }
 
 .whatsapp-picker-count {
-  margin: 0;
+  margin: 0 0 10px;
   color: var(--muted);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+}
+
+.wa-sync-progress {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.wa-sync-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.wa-sync-track {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.wa-sync-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 200ms ease;
+}
+
+.wa-sync-progress .sub {
+  margin: 6px 0 0;
+}
+
+@media (max-width: 640px) {
+  .wa-sync-progress {
+    padding: 8px 10px;
+  }
 }
 
 .whatsapp-picker-search,

@@ -184,6 +184,19 @@ impl MediaKind {
             MediaKind::Other => "attachment",
         }
     }
+
+    /// The inverse of [`MediaKind::as_str`], for reading the archive back.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "image" => Some(Self::Image),
+            "video" => Some(Self::Video),
+            "audio" => Some(Self::Audio),
+            "document" => Some(Self::Document),
+            "sticker" => Some(Self::Sticker),
+            "attachment" => Some(Self::Other),
+            _ => None,
+        }
+    }
 }
 
 /// What one import pass may write, and what it must skip.

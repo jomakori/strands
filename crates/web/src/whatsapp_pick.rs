@@ -342,6 +342,7 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
         _ => base.clone(),
     };
     let chats = snapshot.chats.clone();
+    let history_sync = snapshot.history_sync.clone();
     let needle = query().trim().to_lowercase();
     let visible: Vec<WhatsAppChatIdentity> = chats
         .iter()
@@ -386,6 +387,36 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
                     "{chats.len()} conversations"
                 } else {
                     "{visible.len()} of {chats.len()} conversations"
+                }
+            }
+
+            if history_sync.state == "running"
+                || history_sync.state == "error"
+                || history_sync.last_error.is_some()
+            {
+                div {
+                    class: "wa-sync-progress",
+                    role: "status",
+                    "data-testid": "wa-history-sync",
+                    "data-state": "{history_sync.state}",
+                    p { class: "wa-sync-title",
+                        if history_sync.state == "running" {
+                            "Importing history from WhatsApp — {history_sync.percent}%"
+                        } else if history_sync.state == "idle" {
+                            "Re-link your phone for full WhatsApp history"
+                        } else {
+                            "WhatsApp history sync hit a problem"
+                        }
+                    }
+                    div { class: "wa-sync-track", "aria-hidden": "true",
+                        div { class: "wa-sync-fill", style: "width: {history_sync.percent}%" }
+                    }
+                    p { class: "sub", "data-testid": "wa-history-sync-counts",
+                        "{history_sync.messages_received} messages · {history_sync.chats_received} chats"
+                    }
+                    if let Some(message) = history_sync.last_error.clone() {
+                        p { class: "load-error-text", "data-testid": "wa-history-sync-error", "{message}" }
+                    }
                 }
             }
 
