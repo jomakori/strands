@@ -803,6 +803,51 @@ pub async fn history_messages_for_jids(
     Ok(messages)
 }
 
+/// One chat's oldest archived message: the pagination cursor an on-demand
+/// history page request anchors on. The phone needs to know the oldest
+/// message this server has already archived for a chat before it can answer
+/// with anything older than that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCursor {
+    pub message_id: String,
+    pub from_me: bool,
+    pub sent_at_ms: i64,
+}
+
+/// The oldest archived message per chat, keyed by chat JID.
+///
+/// A chat absent from the returned map has no archived message yet and
+/// cannot be anchored this way — the caller skips it rather than guessing a
+/// starting point.
+pub async fn oldest_history_message_per_chat(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<HashMap<String, HistoryCursor>, AppError> {
+    let rows = sqlx::query_as::<_, (String, String, DateTime<Utc>, bool)>(
+        "SELECT DISTINCT ON (chat_jid) chat_jid, message_id, sent_at, from_me \
+         FROM whatsapp_history_messages \
+         WHERE user_id = $1 \
+         ORDER BY chat_jid, sent_at ASC, message_id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(chat_jid, message_id, sent_at, from_me)| {
+            (
+                chat_jid,
+                HistoryCursor {
+                    message_id,
+                    from_me,
+                    sent_at_ms: sent_at.timestamp_millis(),
+                },
+            )
+        })
+        .collect())
+}
+
 /// Archived distinct message ids per chat JID, from one aggregate query.
 pub async fn archived_messages(
     pool: &PgPool,
