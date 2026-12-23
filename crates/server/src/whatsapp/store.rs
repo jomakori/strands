@@ -287,29 +287,24 @@ pub async fn disconnect(pool: &PgPool, connector_id: Uuid) -> Result<(), AppErro
     Ok(())
 }
 
-/// Replace the chat snapshot taken at pairing time.
+/// Merge live chats into the stored snapshot without deleting stored chats.
 ///
-/// Chats that are no longer on the phone are dropped, so the list the user sees
-/// is the list the phone reports; chats that remain are updated in place,
-/// because `imported_through` is the import watermark and must survive a resync.
+/// A live session list can be partial (a restart or reconnect reports only the
+/// chats it has seen), so it is additive: stored chats absent from `chats`
+/// survive, while matching rows are updated in place so `imported_through` and
+/// a display name already supplied by history sync are kept.
 pub async fn save_chats(
     pool: &PgPool,
     user_id: Uuid,
     chats: &[ChatSummary],
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
-    let jids: Vec<String> = chats.iter().map(|chat| chat.jid.to_string()).collect();
-    sqlx::query("DELETE FROM whatsapp_chats WHERE user_id = $1 AND NOT (jid = ANY($2))")
-        .bind(user_id)
-        .bind(&jids)
-        .execute(&mut *tx)
-        .await?;
     for chat in chats {
         sqlx::query(
             "INSERT INTO whatsapp_chats (user_id, jid, display_name, is_group) \
              VALUES ($1, $2, $3, $4) \
              ON CONFLICT (user_id, jid) DO UPDATE \
-             SET display_name = EXCLUDED.display_name, \
+             SET display_name = COALESCE(EXCLUDED.display_name, whatsapp_chats.display_name), \
                  is_group = EXCLUDED.is_group, \
                  seen_at = now()",
         )
@@ -326,16 +321,16 @@ pub async fn save_chats(
 
 /// Add or rename one chat without touching the rest of the snapshot.
 ///
-/// Unlike `save_chats`, this never deletes: it is how a number is added
-/// before the phone has ever reported it, so there is no full snapshot to
-/// reconcile against. The `ON CONFLICT` makes a repeat add rename instead of
-/// duplicate.
+/// This never deletes: it is how a number is added before the phone has ever
+/// reported it, or how a live event names a chat it just saw. The `ON CONFLICT`
+/// makes a repeat add rename instead of duplicate, and a missing display name
+/// keeps the one already stored.
 pub async fn upsert_chat(pool: &PgPool, user_id: Uuid, chat: &ChatSummary) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO whatsapp_chats (user_id, jid, display_name, is_group) \
          VALUES ($1, $2, $3, $4) \
          ON CONFLICT (user_id, jid) DO UPDATE \
-         SET display_name = EXCLUDED.display_name, \
+         SET display_name = COALESCE(EXCLUDED.display_name, whatsapp_chats.display_name), \
              is_group = EXCLUDED.is_group, \
              seen_at = now()",
     )

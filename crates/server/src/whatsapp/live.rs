@@ -282,7 +282,7 @@ impl Shared {
             .expect("pair refusal is never poisoned") = None;
     }
 
-    fn record(&self, ctx: &MessageContext) {
+    fn record(&self, ctx: &MessageContext, archive: Option<&ArchiveSink>, user_id: Uuid) {
         let Ok(chat) = Jid::parse(&ctx.info.source.chat.to_string()) else {
             // A JID this server cannot address can never be allowlisted, so
             // dropping it loses nothing an import could have used.
@@ -295,19 +295,17 @@ impl Shared {
             .then(|| ctx.info.push_name.trim())
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
+        let summary = ChatSummary {
+            is_group: chat.is_group(),
+            jid: chat.clone(),
+            display_name,
+        };
         if let Ok(mut chats) = self.chats.lock() {
-            upsert(
-                &mut chats,
-                &ChatSummary {
-                    is_group: chat.is_group(),
-                    jid: chat.clone(),
-                    display_name,
-                },
-            );
+            upsert(&mut chats, &summary);
         }
 
-        self.append(vec![BufferedMessage {
-            jid: chat,
+        let message = BufferedMessage {
+            jid: chat.clone(),
             message_id: ctx.info.id.to_string(),
             sent_at: DateTime::from_timestamp_millis(ctx.info.timestamp.as_millis())
                 .unwrap_or_default(),
@@ -315,7 +313,24 @@ impl Shared {
             sender: Some(ctx.info.source.sender.to_string()),
             body: ctx.message.text_content().unwrap_or_default().to_owned(),
             media: media_kind(&ctx.message),
-        }]);
+        };
+
+        self.append(vec![message.clone()]);
+
+        // Durably persist to archive if configured, without blocking the in-memory append.
+        if let Some(sink) = archive {
+            let pool = sink.pool.clone();
+            let msg = message;
+            let chat = summary;
+            tokio::spawn(async move {
+                if let Err(e) = store::upsert_history_messages(&pool, user_id, &[msg]).await {
+                    tracing::warn!(%user_id, ?e, "failed to archive live message");
+                }
+                if let Err(e) = store::upsert_chat(&pool, user_id, &chat).await {
+                    tracing::warn!(%user_id, ?e, "failed to archive live chat");
+                }
+            });
+        }
     }
 
     /// Fold one drained history chunk into the cache: chats in a single lock
@@ -936,6 +951,7 @@ impl SessionFactory for LiveFactory {
             let archive = self.archive.clone();
             let connected_archive = archive.clone();
             let response_archive = archive.clone();
+            let message_archive = archive.clone();
             let recovery_gate = Arc::new(HistoryRecoveryGate::default());
 
             let mut builder = Bot::builder()
@@ -1009,7 +1025,9 @@ impl SessionFactory for LiveFactory {
                 // text out of the event: no reply is ever sent from here.
                 .on_message(move |ctx| {
                     let shared = Arc::clone(&inbox);
-                    async move { shared.record(&ctx) }
+                    let archive = message_archive.clone();
+                    let user = user_id;
+                    async move { shared.record(&ctx, archive.as_ref(), user) }
                 })
                 // The phone pushes its conversation list when the device pairs.
                 // Draining it is what fills the picker before anyone sends a

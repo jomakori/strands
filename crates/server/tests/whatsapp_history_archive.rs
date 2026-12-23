@@ -174,3 +174,83 @@ async fn archive_keeps_chat_metadata_and_progress_accumulates_across_chunks() {
         "recording an error does not discard earlier counts"
     );
 }
+
+#[tokio::test]
+async fn save_chats_merges_a_partial_live_list_without_deleting_stored_chats() {
+    let Some(pool) = connect().await else {
+        return;
+    };
+    let user_id = user(&pool).await;
+    let stored_only = ChatSummary {
+        jid: Jid::parse("15550111@s.whatsapp.net").expect("jid parses"),
+        display_name: Some("Stored Only".to_owned()),
+        is_group: false,
+    };
+    let kept_name = ChatSummary {
+        jid: Jid::parse("15550222@s.whatsapp.net").expect("jid parses"),
+        display_name: Some("Keep Me".to_owned()),
+        is_group: false,
+    };
+    let updated = ChatSummary {
+        jid: Jid::parse("15550333@s.whatsapp.net").expect("jid parses"),
+        display_name: Some("Old Name".to_owned()),
+        is_group: false,
+    };
+    store::save_chats(
+        &pool,
+        user_id,
+        &[stored_only.clone(), kept_name.clone(), updated.clone()],
+    )
+    .await
+    .expect("store initial chats");
+
+    let inserted = ChatSummary {
+        jid: Jid::parse("15550444@s.whatsapp.net").expect("jid parses"),
+        display_name: Some("Live Only".to_owned()),
+        is_group: false,
+    };
+    store::save_chats(
+        &pool,
+        user_id,
+        &[
+            ChatSummary {
+                display_name: None,
+                ..kept_name.clone()
+            },
+            ChatSummary {
+                display_name: Some("New Name".to_owned()),
+                is_group: true,
+                ..updated.clone()
+            },
+            inserted.clone(),
+        ],
+    )
+    .await
+    .expect("merge partial live chats");
+
+    let chats = store::chats(&pool, user_id).await.expect("read chats");
+    let find = |jid: &str| {
+        chats
+            .iter()
+            .find(|chat| chat.jid.as_str() == jid)
+            .unwrap_or_else(|| panic!("stored chat {jid} missing"))
+    };
+    let stored = find(stored_only.jid.as_str());
+    assert_eq!(
+        stored.display_name.as_deref(),
+        Some("Stored Only"),
+        "a chat absent from the live list survives"
+    );
+    let kept = find(kept_name.jid.as_str());
+    assert_eq!(
+        kept.display_name.as_deref(),
+        Some("Keep Me"),
+        "a missing live name does not erase the stored one"
+    );
+    let changed = find(updated.jid.as_str());
+    assert_eq!(changed.display_name.as_deref(), Some("New Name"));
+    assert!(changed.is_group, "a provided group flag updates the chat");
+    let fresh = find(inserted.jid.as_str());
+    assert_eq!(fresh.display_name.as_deref(), Some("Live Only"));
+    assert_eq!(chats.len(), 4, "one row per chat");
+}
