@@ -782,6 +782,35 @@ async fn record_history_request_error(
     }
 }
 
+/// Own identities whose Signal session is reset before a full-history request.
+fn own_session_reset_targets(
+    lid: Option<whatsapp_rust::Jid>,
+    pn: Option<whatsapp_rust::Jid>,
+) -> Vec<whatsapp_rust::Jid> {
+    let mut targets: Vec<whatsapp_rust::Jid> = Vec::new();
+    for candidate in [lid, pn].into_iter().flatten() {
+        if !targets.contains(&candidate) {
+            targets.push(candidate);
+        }
+    }
+    targets
+}
+
+/// Drop stale own Signal sessions so the full-history request starts fresh.
+async fn reset_own_signal_session(client: &Arc<Client>, user_id: UserId) {
+    let own_ids = own_session_reset_targets(client.lid(), client.pn());
+    if own_ids.is_empty() {
+        return;
+    }
+    if let Err(error) = client.signal().delete_sessions(&own_ids).await {
+        tracing::warn!(
+            %user_id,
+            ?error,
+            "whatsapp own signal session could not be reset before full history request"
+        );
+    }
+}
+
 /// Ask the primary phone for full history without disconnecting the link.
 async fn request_full_history(
     client: &Arc<Client>,
@@ -797,6 +826,7 @@ async fn request_full_history(
             "whatsapp history request state could not be started"
         );
     }
+    reset_own_signal_session(client, user_id).await;
     match client.request_full_history_sync(None, None).await {
         Ok(request_id) => tracing::info!(
             %user_id,
@@ -1156,6 +1186,34 @@ mod tests {
             body: "x".into(),
             media: None,
         }
+    }
+
+    #[test]
+    fn own_session_reset_targets_dedupes_lid_and_pn() {
+        use whatsapp_rust::Server;
+        let lid = whatsapp_rust::Jid::new("1111", Server::Lid);
+        let pn = whatsapp_rust::Jid::new("15551230000", Server::Pn);
+
+        assert_eq!(
+            own_session_reset_targets(None, None),
+            Vec::<whatsapp_rust::Jid>::new()
+        );
+        assert_eq!(
+            own_session_reset_targets(Some(lid.clone()), None),
+            vec![lid.clone()]
+        );
+        assert_eq!(
+            own_session_reset_targets(None, Some(pn.clone())),
+            vec![pn.clone()]
+        );
+        assert_eq!(
+            own_session_reset_targets(Some(lid.clone()), Some(pn.clone())),
+            vec![lid.clone(), pn.clone()]
+        );
+        assert_eq!(
+            own_session_reset_targets(Some(lid.clone()), Some(lid.clone())),
+            vec![lid]
+        );
     }
 
     #[test]
