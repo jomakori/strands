@@ -826,34 +826,208 @@ async fn reset_own_signal_session(client: &Arc<Client>, user_id: UserId) {
     }
 }
 
-/// Ask the primary phone for full history without disconnecting the link.
-async fn request_full_history(
+/// How many messages to ask for per chat in the on-demand probe. One page is
+/// enough to learn whether the phone answers at all; this is not a backfill
+/// loop.
+const ON_DEMAND_PROBE_COUNT: i32 = 50;
+
+/// Decide the probe's stored sync state and error text from how many
+/// per-chat asks were issued and how many of those failed. Pure and
+/// DB-free so the decision is testable without a phone or a pool:
+/// - `asked > 0`, no failures: running, no error.
+/// - `asked > 0`, some failures: running, with the last failure's text.
+/// - `asked == 0`: error, with the last failure's text or a fallback
+///   explaining nothing could be asked.
+fn probe_outcome(
+    asked: usize,
+    failed: usize,
+    last_failure: Option<String>,
+) -> (&'static str, Option<String>) {
+    if asked > 0 {
+        ("running", last_failure.filter(|_| failed > 0))
+    } else {
+        (
+            "error",
+            Some(last_failure.unwrap_or_else(|| {
+                "no stored chat had an archived message to anchor an on-demand request".to_owned()
+            })),
+        )
+    }
+}
+
+/// Diagnostic probe: ask the primary phone for one on-demand history page per
+/// stored chat, anchored on the oldest message this server already archived
+/// for that chat.
+///
+/// This replaces [`request_full_history`]'s full-sync request for this
+/// experiment — the goal is to learn whether a non-SMB consumer account's
+/// phone answers per-chat `HISTORY_SYNC_ON_DEMAND` requests at all, not to
+/// backfill. A chat with no archived message is skipped (logged) rather than
+/// guessed at, and every request outcome is logged and reflected in the
+/// stored sync status so the UI never claims a full-history request that was
+/// never sent.
+async fn request_on_demand_history_probe(
     client: &Arc<Client>,
     archive: Option<&ArchiveSink>,
     user_id: UserId,
 ) {
-    if let Some(sink) = archive
-        && let Err(error) = store::begin_history_sync_request(&sink.pool, user_id).await
+    let Some(sink) = archive else {
+        tracing::warn!(
+            %user_id,
+            "whatsapp on-demand history probe skipped: no archive sink configured"
+        );
+        return;
+    };
+
+    let chats = match store::chats(&sink.pool, user_id).await {
+        Ok(chats) => chats,
+        Err(error) => {
+            tracing::warn!(%user_id, ?error, "whatsapp on-demand history probe: stored chats could not be read");
+            record_history_request_error(
+                archive,
+                user_id,
+                &format!("stored chats could not be read: {error:?}"),
+            )
+            .await;
+            return;
+        }
+    };
+    if chats.is_empty() {
+        tracing::info!(%user_id, "whatsapp on-demand history probe: no stored chats to ask");
+        return;
+    }
+
+    let cursors = match store::oldest_history_message_per_chat(&sink.pool, user_id).await {
+        Ok(cursors) => cursors,
+        Err(error) => {
+            tracing::warn!(%user_id, ?error, "whatsapp on-demand history probe: oldest archived messages could not be read");
+            record_history_request_error(
+                archive,
+                user_id,
+                &format!("oldest archived messages could not be read: {error:?}"),
+            )
+            .await;
+            return;
+        }
+    };
+
+    if let Err(error) = store::begin_history_sync_request(&sink.pool, user_id).await {
+        tracing::warn!(
+            %user_id,
+            ?error,
+            "whatsapp on-demand history probe state could not be started"
+        );
+    }
+    reset_own_signal_session(client, user_id).await;
+
+    let total = chats.len();
+    let mut asked = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut last_failure: Option<String> = None;
+    for chat in &chats {
+        let chat_jid = chat.jid.as_str();
+        let Some(cursor) = cursors.get(chat_jid) else {
+            tracing::info!(
+                %user_id,
+                chat_jid,
+                "whatsapp on-demand history probe: chat has no archived message, skipping"
+            );
+            skipped += 1;
+            continue;
+        };
+        let wa_jid = match chat_jid.parse::<whatsapp_rust::Jid>() {
+            Ok(jid) => jid,
+            Err(error) => {
+                tracing::warn!(
+                    %user_id,
+                    chat_jid,
+                    %error,
+                    "whatsapp on-demand history probe: stored chat JID could not be parsed, skipping"
+                );
+                let message = format!("chat {chat_jid}: invalid JID: {error}");
+                record_history_request_error(archive, user_id, &message).await;
+                last_failure = Some(message);
+                failed += 1;
+                continue;
+            }
+        };
+        let request_id = client.generate_message_id();
+        match client
+            .fetch_message_history_with_id(
+                &wa_jid,
+                &cursor.message_id,
+                cursor.from_me,
+                cursor.sent_at_ms,
+                ON_DEMAND_PROBE_COUNT,
+                &request_id,
+            )
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    %user_id,
+                    chat_jid,
+                    request_id = request_id.as_str(),
+                    "whatsapp on-demand history page requested"
+                );
+                asked += 1;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %user_id,
+                    chat_jid,
+                    request_id = request_id.as_str(),
+                    %error,
+                    "whatsapp on-demand history page request failed"
+                );
+                let message = format!("chat {chat_jid}: on-demand history request failed: {error}");
+                record_history_request_error(archive, user_id, &message).await;
+                last_failure = Some(message);
+                failed += 1;
+            }
+        }
+    }
+
+    tracing::info!(
+        %user_id,
+        total,
+        asked,
+        skipped,
+        failed,
+        "whatsapp on-demand history probe finished issuing per-chat requests"
+    );
+
+    // Reflect the probe's outcome in the stored sync row so the UI never
+    // claims a full-history request that was never sent: `running` while at
+    // least one page is in flight awaiting the phone's answer, `error` when
+    // nothing could be asked at all.
+    let (state, last_error) = probe_outcome(asked, failed, last_failure);
+    if let Err(error) = store::record_history_chunk(
+        &sink.pool,
+        user_id,
+        HistoryChunkSync {
+            state,
+            percent: 0,
+            chunk_order: None,
+            sync_type: Some(6), // HISTORY_SYNC_ON_DEMAND
+            // Asks issued are not chats received: the phone has not answered
+            // yet, so this probe has archived nothing this round. The real
+            // `chats_received`/`messages_received` counts come later, from
+            // `record_history_chunk` calls the HistorySync handler makes as
+            // on-demand chunks actually drain.
+            messages: 0,
+            chats: 0,
+            last_error: last_error.as_deref(),
+        },
+    )
+    .await
     {
         tracing::warn!(
             %user_id,
             ?error,
-            "whatsapp history request state could not be started"
+            "whatsapp on-demand history probe status could not be recorded"
         );
-    }
-    reset_own_signal_session(client, user_id).await;
-    match client.request_full_history_sync(None, None).await {
-        Ok(request_id) => tracing::info!(
-            %user_id,
-            request_id = request_id.as_str(),
-            "whatsapp full history sync requested"
-        ),
-        Err(error) => {
-            let message =
-                format!("could not request full WhatsApp history from the phone: {error}");
-            tracing::warn!(%user_id, %error, "whatsapp full history sync request failed");
-            record_history_request_error(archive, user_id, &message).await;
-        }
     }
 }
 
@@ -1006,7 +1180,8 @@ impl SessionFactory for LiveFactory {
                         shared.clear_refusal();
                         shared.mutate(LinkState::on_paired);
                         if needs_recovery && gate.claim() {
-                            request_full_history(&client, archive.as_ref(), user_id).await;
+                            request_on_demand_history_probe(&client, archive.as_ref(), user_id)
+                                .await;
                         }
                     }
                 })
@@ -1077,6 +1252,11 @@ impl SessionFactory for LiveFactory {
                         let sync_type = sync.sync_type();
                         let order = sync.chunk_order();
                         let progress = sync.progress();
+                        // On-demand chunks carry a correlation id back to the
+                        // request that asked for them; server-pushed syncs
+                        // (e.g. InitialBootstrap) have none. Read it before
+                        // `compressed` moves into `spawn_blocking` below.
+                        let session_id = sync.peer_data_request_session_id().map(str::to_owned);
                         let drained = tokio::task::spawn_blocking(move || {
                             let lazy =
                                 LazyHistorySync::new(compressed, size, sync_type, order, progress);
@@ -1134,11 +1314,13 @@ impl SessionFactory for LiveFactory {
                         // One line per chunk: what arrived, what the library
                         // skipped, what this server refused, and what the
                         // bounded inbox kept or evicted.
+                        let session_id = session_id.as_deref().unwrap_or("");
                         match failed {
                             Some(failure) => tracing::warn!(
                                 sync_type,
                                 chunk_order = order,
                                 progress,
+                                session_id,
                                 counted,
                                 skipped,
                                 rejected,
@@ -1151,6 +1333,7 @@ impl SessionFactory for LiveFactory {
                                 sync_type,
                                 chunk_order = order,
                                 progress,
+                                session_id,
                                 counted,
                                 skipped,
                                 rejected,
@@ -1655,6 +1838,52 @@ mod tests {
             history_response_error(None)
                 .expect("error")
                 .contains("unknown response")
+        );
+    }
+
+    // `ON_DEMAND_PROBE_COUNT > 0` is enforced at compile time, not by a
+    // runtime test: clippy's `assertions_on_constants` rejects asserting a
+    // `const` value in a `#[test]`, and a non-const assertion would just
+    // restate the literal.
+    const _: () = assert!(ON_DEMAND_PROBE_COUNT > 0);
+
+    #[test]
+    fn probe_outcome_running_with_no_error_when_every_ask_succeeded() {
+        assert_eq!(probe_outcome(3, 0, None), ("running", None));
+    }
+
+    #[test]
+    fn probe_outcome_running_with_error_text_when_some_asks_failed() {
+        let (state, last_error) = probe_outcome(2, 1, Some("chat x: boom".to_owned()));
+        assert_eq!(state, "running");
+        assert_eq!(last_error.as_deref(), Some("chat x: boom"));
+    }
+
+    #[test]
+    fn probe_outcome_drops_stale_failure_text_when_none_actually_failed() {
+        // `last_failure` can only be `Some` when `failed > 0` in the real call
+        // site, but the helper itself must not report an error state's text
+        // on a fully successful run if ever called with mismatched counts.
+        let (state, last_error) = probe_outcome(3, 0, Some("stale".to_owned()));
+        assert_eq!(state, "running");
+        assert_eq!(last_error, None);
+    }
+
+    #[test]
+    fn probe_outcome_errors_with_last_failure_text_when_nothing_was_asked() {
+        let (state, last_error) = probe_outcome(0, 1, Some("chat y: invalid JID".to_owned()));
+        assert_eq!(state, "error");
+        assert_eq!(last_error.as_deref(), Some("chat y: invalid JID"));
+    }
+
+    #[test]
+    fn probe_outcome_errors_with_fallback_text_when_nothing_was_asked_or_failed() {
+        let (state, last_error) = probe_outcome(0, 0, None);
+        assert_eq!(state, "error");
+        let message = last_error.expect("a fallback explanation is always set");
+        assert!(
+            message.contains("no stored chat had an archived message"),
+            "{message}"
         );
     }
 
