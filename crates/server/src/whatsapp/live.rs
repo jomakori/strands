@@ -26,9 +26,8 @@
 //! instead of asking for another scan. The temp file is removed as soon as the
 //! session is parked or dropped.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,12 +37,15 @@ use strands_core::UserId;
 use uuid::Uuid;
 use whatsapp_rust::pair_code::{PairCodeOptions, PairError};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::wacore::store::device::{Device, DevicePropsOverride, default_history_sync_config};
-use whatsapp_rust::wacore::store::traits::DeviceStore;
+use whatsapp_rust::wacore::store::device::{DevicePropsOverride, default_history_sync_config};
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
 use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use whatsapp_rust::waproto::whatsapp::message::peer_data_operation_request_response_message::peer_data_operation_result::FullHistorySyncOnDemandResponseCode;
 
+use super::backfill::{
+    BackfillBridge, BackfillEngine, BackfillPageRequest, PageDelivery, PageOutcome,
+    PageWaiter,
+};
 use super::bridge::{
     BufferedMessage, ChatSummary, GroupMember, Jid, LinkState, MediaKind, PairingCode,
     SessionFactory, WhatsAppError, WhatsAppSession,
@@ -79,42 +81,6 @@ fn pair_refusal_text(error: &PairError) -> String {
     match error.rejection() {
         Some(rejection) if rejection.is_throttled() => PAIR_THROTTLED.to_owned(),
         _ => format!("WhatsApp refused the pairing code ({error}): scan the QR code instead"),
-    }
-}
-
-/// Existing links were paired with recent-only props.
-fn is_relink_marker(row: &store::HistorySyncRow) -> bool {
-    row.state == "idle"
-        && row
-            .last_error
-            .as_deref()
-            .is_some_and(|message| message.contains("re-link"))
-}
-
-/// A restored link needs an on-demand request when its stored device props are
-/// not the full-sync row, or when an earlier build left the legacy relink marker.
-fn needs_full_history_recovery(restored: bool, props_ready: bool, relink_marker: bool) -> bool {
-    restored && (!props_ready || relink_marker)
-}
-
-/// Whether the stored device props advertise the full-history on-demand row.
-fn has_full_history_props(device: &Device) -> bool {
-    device.device_props.require_full_sync == Some(true)
-        && device
-            .device_props
-            .history_sync_config
-            .as_option()
-            .and_then(|config| config.on_demand_ready)
-            .unwrap_or(false)
-}
-
-/// One request per restored session; connection retries must not loop.
-#[derive(Default)]
-struct HistoryRecoveryGate(AtomicBool);
-
-impl HistoryRecoveryGate {
-    fn claim(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
     }
 }
 
@@ -509,11 +475,205 @@ async fn open_store(
         .map_err(|error| WhatsAppError::Transport(format!("session store: {error}")))
 }
 
+struct PendingPage {
+    sender: tokio::sync::oneshot::Sender<PageOutcome>,
+    chat_jid: String,
+}
+
+/// Production [`BackfillBridge`] over the live `whatsapp-rust` client.
+///
+/// Pending pages are keyed by the request id used as the on-demand
+/// `peer_data_request_session_id`, so the existing `Event::HistorySync`
+/// handler can hand each drained page to the waiting engine.
+struct LiveBackfillBridge {
+    client: Arc<Mutex<Option<Arc<Client>>>>,
+    pending: Arc<Mutex<HashMap<String, PendingPage>>>,
+}
+
+impl LiveBackfillBridge {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            client: Arc::new(Mutex::new(None)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn set_client(&self, client: &Arc<Client>) {
+        *self.client.lock().expect("backfill client is never poisoned") = Some(Arc::clone(client));
+    }
+
+    /// Drop every outstanding page waiter. A disconnected link cannot answer
+    /// them; dropping the senders resolves the waiters as disconnected so the
+    /// engine leaves those jobs on their persisted cursors for reconnect.
+    fn disconnect_pending(&self) {
+        self.pending
+            .lock()
+            .expect("pending backfill pages are never poisoned")
+            .clear();
+    }
+
+    /// Snapshot what the archive needs before the existing chunk write runs:
+    /// the pending job's chat and the ids already archived for it.
+    async fn prepare_delivery(
+        &self,
+        session_id: &str,
+        messages: &[BufferedMessage],
+        progress: Option<u32>,
+        pool: &PgPool,
+        user_id: UserId,
+    ) -> Option<PageDelivery> {
+        let chat_jid = {
+            let pending = self
+                .pending
+                .lock()
+                .expect("pending backfill pages are never poisoned");
+            pending.get(session_id)?.chat_jid.clone()
+        };
+        let already_archived = match store::archived_messages(pool, user_id).await {
+            Ok(mut by_chat) => by_chat.remove(&chat_jid).unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(
+                    %user_id,
+                    %chat_jid,
+                    ?error,
+                    "whatsapp backfill could not snapshot archived messages; treating page ids as new"
+                );
+                HashSet::new()
+            }
+        };
+        Some(PageDelivery {
+            messages: messages
+                .iter()
+                .filter(|message| message.jid.as_str() == chat_jid)
+                .cloned()
+                .collect(),
+            progress,
+            already_archived,
+            exhausted: progress == Some(100),
+        })
+    }
+
+    /// Hand the drained page to the waiting engine after it has been archived.
+    fn deliver(&self, session_id: &str, delivery: PageDelivery) {
+        let pending = self
+            .pending
+            .lock()
+            .expect("pending backfill pages are never poisoned")
+            .remove(session_id);
+        match pending {
+            Some(page) => {
+                let _ = page.sender.send(PageOutcome::Delivered(delivery));
+            }
+            None => tracing::info!(
+                session_id,
+                "whatsapp history page arrived with no waiting backfill request"
+            ),
+        }
+    }
+}
+
+impl BackfillBridge for LiveBackfillBridge {
+    fn generate_request_id(&self) -> String {
+        let client = self
+            .client
+            .lock()
+            .expect("backfill client is never poisoned")
+            .clone();
+        match client {
+            Some(client) => client.generate_message_id().as_str().to_owned(),
+            None => Uuid::new_v4().simple().to_string().to_uppercase(),
+        }
+    }
+
+    fn request_page(
+        &self,
+        request: BackfillPageRequest,
+    ) -> BoxFuture<'static, Result<PageWaiter, WhatsAppError>> {
+        let client_lock = Arc::clone(&self.client);
+        let pending_lock = Arc::clone(&self.pending);
+        Box::pin(async move {
+            let client = client_lock
+                .lock()
+                .expect("backfill client is never poisoned")
+                .clone()
+                .ok_or(WhatsAppError::NotLinked)?;
+            let chat_jid = request.chat_jid.parse::<whatsapp_rust::Jid>().map_err(|error| {
+                WhatsAppError::Transport(format!(
+                    "invalid backfill chat JID {}: {error}",
+                    request.chat_jid
+                ))
+            })?;
+            let message_id = MessageId::new(&request.request_id).map_err(|error| {
+                WhatsAppError::Transport(format!(
+                    "invalid backfill request id {}: {error}",
+                    request.request_id
+                ))
+            })?;
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            pending_lock
+                .lock()
+                .expect("pending backfill pages are never poisoned")
+                .insert(
+                    request.request_id.clone(),
+                    PendingPage {
+                        sender,
+                        chat_jid: request.chat_jid.clone(),
+                    },
+                );
+            if let Err(error) = client
+                .fetch_message_history_with_id(
+                    &chat_jid,
+                    &request.oldest_msg_id,
+                    request.oldest_from_me,
+                    request.oldest_sent_at_ms,
+                    request.count,
+                    &message_id,
+                )
+                .await
+            {
+                pending_lock
+                    .lock()
+                    .expect("pending backfill pages are never poisoned")
+                    .remove(&request.request_id);
+                return Err(WhatsAppError::Transport(format!(
+                    "history page request failed: {error}"
+                )));
+            }
+            Ok(Box::pin(async move {
+                receiver.await.unwrap_or(PageOutcome::Disconnected)
+            }) as PageWaiter)
+        })
+    }
+
+    fn forget_page(&self, request_id: &str) {
+        self.pending
+            .lock()
+            .expect("pending backfill pages are never poisoned")
+            .remove(request_id);
+    }
+}
+
+#[derive(Clone)]
+struct LiveBackfill {
+    engine: Arc<BackfillEngine>,
+    bridge: Arc<LiveBackfillBridge>,
+}
+
+impl LiveBackfill {
+    fn new(pool: PgPool) -> Self {
+        let bridge = LiveBackfillBridge::new();
+        let engine = BackfillEngine::new(pool, Arc::clone(&bridge) as Arc<dyn BackfillBridge>);
+        Self { engine, bridge }
+    }
+}
+
 /// One account's live client.
 pub struct LiveSession {
+    user_id: UserId,
     shared: Arc<Shared>,
     handle: Mutex<Option<BotHandle>>,
     files: SessionFiles,
+    backfill: Option<LiveBackfill>,
 }
 
 impl WhatsAppSession for LiveSession {
@@ -720,6 +880,9 @@ impl WhatsAppSession for LiveSession {
 
     fn unlink(&self) -> BoxFuture<'_, Result<(), WhatsAppError>> {
         Box::pin(async move {
+            if let Some(backfill) = &self.backfill {
+                backfill.bridge.disconnect_pending();
+            }
             let Some(handle) = self.handle.lock().expect("handle is never poisoned").take() else {
                 return Err(WhatsAppError::NotLinked);
             };
@@ -736,6 +899,9 @@ impl WhatsAppSession for LiveSession {
 
     fn park(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, WhatsAppError>> {
         Box::pin(async move {
+            if let Some(backfill) = &self.backfill {
+                backfill.bridge.disconnect_pending();
+            }
             let handle = self.handle.lock().expect("handle is never poisoned").take();
             let mut clean = true;
             if let Some(handle) = handle {
@@ -777,6 +943,46 @@ impl WhatsAppSession for LiveSession {
             }
         })
     }
+
+    fn select_backfill_chat(
+        &self,
+        identity_id: &str,
+        chat_jid: &str,
+    ) -> BoxFuture<'_, Result<(), WhatsAppError>> {
+        let identity_id = identity_id.to_owned();
+        let chat_jid = chat_jid.to_owned();
+        Box::pin(async move {
+            let backfill = self
+                .backfill
+                .as_ref()
+                .ok_or(WhatsAppError::NotConfigured)?;
+            backfill
+                .engine
+                .select_chat(self.user_id, &identity_id, &chat_jid)
+                .await
+                .map_err(|error| WhatsAppError::Transport(format!("{error:?}")))?;
+            backfill.engine.kick(self.user_id);
+            Ok(())
+        })
+    }
+
+    fn deselect_backfill_chat(
+        &self,
+        identity_id: &str,
+    ) -> BoxFuture<'_, Result<(), WhatsAppError>> {
+        let identity_id = identity_id.to_owned();
+        Box::pin(async move {
+            let backfill = self
+                .backfill
+                .as_ref()
+                .ok_or(WhatsAppError::NotConfigured)?;
+            backfill
+                .engine
+                .deselect_chat(self.user_id, &identity_id)
+                .await
+                .map_err(|error| WhatsAppError::Transport(format!("{error:?}")))
+        })
+    }
 }
 
 /// Record a server-side full-history request failure in the picker state.
@@ -793,240 +999,6 @@ async fn record_history_request_error(
             %user_id,
             ?error,
             "whatsapp history request error could not be recorded"
-        );
-    }
-}
-
-/// Own identities whose Signal session is reset before a full-history request.
-fn own_session_reset_targets(
-    lid: Option<whatsapp_rust::Jid>,
-    pn: Option<whatsapp_rust::Jid>,
-) -> Vec<whatsapp_rust::Jid> {
-    let mut targets: Vec<whatsapp_rust::Jid> = Vec::new();
-    for candidate in [lid, pn].into_iter().flatten() {
-        if !targets.contains(&candidate) {
-            targets.push(candidate);
-        }
-    }
-    targets
-}
-
-/// Drop stale own Signal sessions so the full-history request starts fresh.
-async fn reset_own_signal_session(client: &Arc<Client>, user_id: UserId) {
-    let own_ids = own_session_reset_targets(client.lid(), client.pn());
-    if own_ids.is_empty() {
-        return;
-    }
-    if let Err(error) = client.signal().delete_sessions(&own_ids).await {
-        tracing::warn!(
-            %user_id,
-            ?error,
-            "whatsapp own signal session could not be reset before full history request"
-        );
-    }
-}
-
-/// How many messages to ask for per chat in the on-demand probe. One page is
-/// enough to learn whether the phone answers at all; this is not a backfill
-/// loop.
-const ON_DEMAND_PROBE_COUNT: i32 = 50;
-
-/// Decide the probe's stored sync state and error text from how many
-/// per-chat asks were issued and how many of those failed. Pure and
-/// DB-free so the decision is testable without a phone or a pool:
-/// - `asked > 0`, no failures: running, no error.
-/// - `asked > 0`, some failures: running, with the last failure's text.
-/// - `asked == 0`: error, with the last failure's text or a fallback
-///   explaining nothing could be asked.
-fn probe_outcome(
-    asked: usize,
-    failed: usize,
-    last_failure: Option<String>,
-) -> (&'static str, Option<String>) {
-    if asked > 0 {
-        ("running", last_failure.filter(|_| failed > 0))
-    } else {
-        (
-            "error",
-            Some(last_failure.unwrap_or_else(|| {
-                "no stored chat had an archived message to anchor an on-demand request".to_owned()
-            })),
-        )
-    }
-}
-
-/// Diagnostic probe: ask the primary phone for one on-demand history page per
-/// stored chat, anchored on the oldest message this server already archived
-/// for that chat.
-///
-/// This replaces [`request_full_history`]'s full-sync request for this
-/// experiment — the goal is to learn whether a non-SMB consumer account's
-/// phone answers per-chat `HISTORY_SYNC_ON_DEMAND` requests at all, not to
-/// backfill. A chat with no archived message is skipped (logged) rather than
-/// guessed at, and every request outcome is logged and reflected in the
-/// stored sync status so the UI never claims a full-history request that was
-/// never sent.
-async fn request_on_demand_history_probe(
-    client: &Arc<Client>,
-    archive: Option<&ArchiveSink>,
-    user_id: UserId,
-) {
-    let Some(sink) = archive else {
-        tracing::warn!(
-            %user_id,
-            "whatsapp on-demand history probe skipped: no archive sink configured"
-        );
-        return;
-    };
-
-    let chats = match store::chats(&sink.pool, user_id).await {
-        Ok(chats) => chats,
-        Err(error) => {
-            tracing::warn!(%user_id, ?error, "whatsapp on-demand history probe: stored chats could not be read");
-            record_history_request_error(
-                archive,
-                user_id,
-                &format!("stored chats could not be read: {error:?}"),
-            )
-            .await;
-            return;
-        }
-    };
-    if chats.is_empty() {
-        tracing::info!(%user_id, "whatsapp on-demand history probe: no stored chats to ask");
-        return;
-    }
-
-    let cursors = match store::oldest_history_message_per_chat(&sink.pool, user_id).await {
-        Ok(cursors) => cursors,
-        Err(error) => {
-            tracing::warn!(%user_id, ?error, "whatsapp on-demand history probe: oldest archived messages could not be read");
-            record_history_request_error(
-                archive,
-                user_id,
-                &format!("oldest archived messages could not be read: {error:?}"),
-            )
-            .await;
-            return;
-        }
-    };
-
-    if let Err(error) = store::begin_history_sync_request(&sink.pool, user_id).await {
-        tracing::warn!(
-            %user_id,
-            ?error,
-            "whatsapp on-demand history probe state could not be started"
-        );
-    }
-    reset_own_signal_session(client, user_id).await;
-
-    let total = chats.len();
-    let mut asked = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
-    let mut last_failure: Option<String> = None;
-    for chat in &chats {
-        let chat_jid = chat.jid.as_str();
-        let Some(cursor) = cursors.get(chat_jid) else {
-            tracing::info!(
-                %user_id,
-                chat_jid,
-                "whatsapp on-demand history probe: chat has no archived message, skipping"
-            );
-            skipped += 1;
-            continue;
-        };
-        let wa_jid = match chat_jid.parse::<whatsapp_rust::Jid>() {
-            Ok(jid) => jid,
-            Err(error) => {
-                tracing::warn!(
-                    %user_id,
-                    chat_jid,
-                    %error,
-                    "whatsapp on-demand history probe: stored chat JID could not be parsed, skipping"
-                );
-                let message = format!("chat {chat_jid}: invalid JID: {error}");
-                record_history_request_error(archive, user_id, &message).await;
-                last_failure = Some(message);
-                failed += 1;
-                continue;
-            }
-        };
-        let request_id = client.generate_message_id();
-        match client
-            .fetch_message_history_with_id(
-                &wa_jid,
-                &cursor.message_id,
-                cursor.from_me,
-                cursor.sent_at_ms,
-                ON_DEMAND_PROBE_COUNT,
-                &request_id,
-            )
-            .await
-        {
-            Ok(()) => {
-                tracing::info!(
-                    %user_id,
-                    chat_jid,
-                    request_id = request_id.as_str(),
-                    "whatsapp on-demand history page requested"
-                );
-                asked += 1;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %user_id,
-                    chat_jid,
-                    request_id = request_id.as_str(),
-                    %error,
-                    "whatsapp on-demand history page request failed"
-                );
-                let message = format!("chat {chat_jid}: on-demand history request failed: {error}");
-                record_history_request_error(archive, user_id, &message).await;
-                last_failure = Some(message);
-                failed += 1;
-            }
-        }
-    }
-
-    tracing::info!(
-        %user_id,
-        total,
-        asked,
-        skipped,
-        failed,
-        "whatsapp on-demand history probe finished issuing per-chat requests"
-    );
-
-    // Reflect the probe's outcome in the stored sync row so the UI never
-    // claims a full-history request that was never sent: `running` while at
-    // least one page is in flight awaiting the phone's answer, `error` when
-    // nothing could be asked at all.
-    let (state, last_error) = probe_outcome(asked, failed, last_failure);
-    if let Err(error) = store::record_history_chunk(
-        &sink.pool,
-        user_id,
-        HistoryChunkSync {
-            state,
-            percent: 0,
-            chunk_order: None,
-            sync_type: Some(6), // HISTORY_SYNC_ON_DEMAND
-            // Asks issued are not chats received: the phone has not answered
-            // yet, so this probe has archived nothing this round. The real
-            // `chats_received`/`messages_received` counts come later, from
-            // `record_history_chunk` calls the HistorySync handler makes as
-            // on-demand chunks actually drain.
-            messages: 0,
-            chats: 0,
-            last_error: last_error.as_deref(),
-        },
-    )
-    .await
-    {
-        tracing::warn!(
-            %user_id,
-            ?error,
-            "whatsapp on-demand history probe status could not be recorded"
         );
     }
 }
@@ -1081,52 +1053,29 @@ impl SessionFactory for LiveFactory {
                     return Err(error);
                 }
             };
-            let props_ready = match DeviceStore::load(&store).await {
-                Ok(Some(device)) => has_full_history_props(&device),
-                Ok(None) => false,
-                Err(error) => {
-                    tracing::warn!(%user_id, ?error, "whatsapp stored device props could not be read");
-                    false
-                }
-            };
-            let relink_marker = match &self.archive {
-                Some(sink) => match store::history_sync(&sink.pool, user_id).await {
-                    Ok(Some(row)) => is_relink_marker(&row),
-                    Ok(None) => false,
-                    Err(error) => {
-                        tracing::warn!(%user_id, ?error, "whatsapp history sync state could not be read");
-                        false
-                    }
-                },
-                None => false,
-            };
-            let needs_recovery =
-                needs_full_history_recovery(restore.is_some(), props_ready, relink_marker);
-            if relink_marker
-                && let Some(sink) = &self.archive
-                && let Err(error) =
-                    store::clear_history_sync_relink_marker(&sink.pool, user_id).await
-            {
-                tracing::warn!(%user_id, ?error, "whatsapp history relink marker could not be cleared");
-            }
-
             let shared = Arc::new(Shared::new(LinkState::AwaitingScan {
                 qr: None,
                 pair_code: None,
             }));
+            // STRD-95: the paging engine resumes jobs on connect instead of
+            // the old one-shot on-demand history probe.
+            let backfill = self
+                .archive
+                .as_ref()
+                .map(|sink| LiveBackfill::new(sink.pool.clone()));
 
             let qr = Arc::clone(&shared);
             let pair = Arc::clone(&shared);
             let refused = Arc::clone(&shared);
             let connected = Arc::clone(&shared);
+            let connected_backfill = backfill.clone();
             let logged_out = Arc::clone(&shared);
             let inbox = Arc::clone(&shared);
             let history = Arc::clone(&shared);
+            let history_backfill = backfill.clone();
             let archive = self.archive.clone();
-            let connected_archive = archive.clone();
             let response_archive = archive.clone();
             let message_archive = archive.clone();
-            let recovery_gate = Arc::new(HistoryRecoveryGate::default());
 
             let mut builder = Bot::builder()
                 .with_backend(store)
@@ -1174,14 +1123,14 @@ impl SessionFactory for LiveFactory {
                 })
                 .on_connected(move |client| {
                     let shared = Arc::clone(&connected);
-                    let archive = connected_archive.clone();
-                    let gate = Arc::clone(&recovery_gate);
+                    let backfill = connected_backfill.clone();
                     async move {
                         shared.clear_refusal();
                         shared.mutate(LinkState::on_paired);
-                        if needs_recovery && gate.claim() {
-                            request_on_demand_history_probe(&client, archive.as_ref(), user_id)
-                                .await;
+                        // Resume queued/running backfill jobs on (re)connect.
+                        if let Some(backfill) = &backfill {
+                            backfill.bridge.set_client(&client);
+                            backfill.engine.kick(user_id);
                         }
                     }
                 })
@@ -1240,6 +1189,7 @@ impl SessionFactory for LiveFactory {
                 .on_event_for(&[EventKind::HistorySync], move |event, _client| {
                     let shared = Arc::clone(&history);
                     let archive = archive.clone();
+                    let history_backfill = history_backfill.clone();
                     async move {
                         let Event::HistorySync(sync) = &*event else {
                             return;
@@ -1276,6 +1226,22 @@ impl SessionFactory for LiveFactory {
                         let chats_for_archive = chunk.chats.clone();
                         let messages_for_archive = chunk.messages.clone();
                         let cached = shared.merge(chunk);
+                        let page_session = session_id.as_deref().unwrap_or("").to_owned();
+                        let page_delivery = match (&archive, &history_backfill) {
+                            (Some(sink), Some(backfill)) => {
+                                backfill
+                                    .bridge
+                                    .prepare_delivery(
+                                        &page_session,
+                                        &messages_for_archive,
+                                        progress,
+                                        &sink.pool,
+                                        user_id,
+                                    )
+                                    .await
+                            }
+                            _ => None,
+                        };
                         if let Some(sink) = &archive
                             && let Err(error) = persist_history_chunk(
                                 sink,
@@ -1310,6 +1276,14 @@ impl SessionFactory for LiveFactory {
                                     "whatsapp history sync error could not be recorded"
                                 );
                             }
+                            if let Some(backfill) = &history_backfill {
+                                backfill.bridge.forget_page(&page_session);
+                            }
+                        }
+                        if let (Some(backfill), Some(delivery)) =
+                            (&history_backfill, page_delivery)
+                        {
+                            backfill.bridge.deliver(&page_session, delivery);
                         }
                         // One line per chunk: what arrived, what the library
                         // skipped, what this server refused, and what the
@@ -1359,9 +1333,11 @@ impl SessionFactory for LiveFactory {
             let handle = bot.spawn();
 
             Ok(Arc::new(LiveSession {
+                user_id,
                 shared,
                 handle: Mutex::new(Some(handle)),
                 files,
+                backfill,
             }) as Arc<dyn WhatsAppSession>)
         })
     }
@@ -1387,34 +1363,6 @@ mod tests {
             body: "x".into(),
             media: None,
         }
-    }
-
-    #[test]
-    fn own_session_reset_targets_dedupes_lid_and_pn() {
-        use whatsapp_rust::Server;
-        let lid = whatsapp_rust::Jid::new("1111", Server::Lid);
-        let pn = whatsapp_rust::Jid::new("15551230000", Server::Pn);
-
-        assert_eq!(
-            own_session_reset_targets(None, None),
-            Vec::<whatsapp_rust::Jid>::new()
-        );
-        assert_eq!(
-            own_session_reset_targets(Some(lid.clone()), None),
-            vec![lid.clone()]
-        );
-        assert_eq!(
-            own_session_reset_targets(None, Some(pn.clone())),
-            vec![pn.clone()]
-        );
-        assert_eq!(
-            own_session_reset_targets(Some(lid.clone()), Some(pn.clone())),
-            vec![lid.clone(), pn.clone()]
-        );
-        assert_eq!(
-            own_session_reset_targets(Some(lid.clone()), Some(lid.clone())),
-            vec![lid]
-        );
     }
 
     #[test]
@@ -1717,12 +1665,14 @@ mod tests {
         }
 
         let session = LiveSession {
+            user_id: Uuid::new_v4(),
             shared: Arc::new(Shared::new(LinkState::AwaitingScan {
                 qr: None,
                 pair_code: None,
             })),
             handle: Mutex::new(None),
             files,
+            backfill: None,
         };
         let parked = session
             .park()
@@ -1768,55 +1718,6 @@ mod tests {
     }
 
     #[test]
-    fn restored_links_need_recovery_only_when_props_or_marker_are_stale() {
-        assert!(needs_full_history_recovery(true, false, false));
-        assert!(needs_full_history_recovery(true, true, true));
-        assert!(!needs_full_history_recovery(true, true, false));
-        assert!(!needs_full_history_recovery(false, false, true));
-        assert!(!needs_full_history_recovery(false, true, false));
-    }
-
-    #[test]
-    fn stored_device_props_must_advertise_on_demand_full_history() {
-        let mut device = Device::new();
-        assert!(!has_full_history_props(&device));
-
-        device.set_device_props(full_sync_device_props());
-        assert!(has_full_history_props(&device));
-
-        device.set_device_props(full_sync_device_props().with_require_full_sync(false));
-        assert!(!has_full_history_props(&device));
-    }
-
-    #[test]
-    fn legacy_relink_marker_is_detected_only_in_idle_state() {
-        let marker = store::HistorySyncRow {
-            state: "idle".to_owned(),
-            last_error: Some(
-                "this link was paired before full history sync was enabled: re-link your phone once \
-                 to request full WhatsApp history"
-                    .to_owned(),
-            ),
-            ..store::HistorySyncRow::default()
-        };
-        assert!(is_relink_marker(&marker));
-        assert!(!is_relink_marker(&store::HistorySyncRow::default()));
-
-        let running = store::HistorySyncRow {
-            state: "running".to_owned(),
-            ..marker
-        };
-        assert!(!is_relink_marker(&running));
-    }
-
-    #[test]
-    fn history_recovery_gate_claims_a_single_request() {
-        let gate = HistoryRecoveryGate::default();
-        assert!(gate.claim());
-        assert!(!gate.claim(), "reconnects must not send a second request");
-    }
-
-    #[test]
     fn history_response_codes_map_to_picker_errors() {
         use FullHistorySyncOnDemandResponseCode as Code;
 
@@ -1838,52 +1739,6 @@ mod tests {
             history_response_error(None)
                 .expect("error")
                 .contains("unknown response")
-        );
-    }
-
-    // `ON_DEMAND_PROBE_COUNT > 0` is enforced at compile time, not by a
-    // runtime test: clippy's `assertions_on_constants` rejects asserting a
-    // `const` value in a `#[test]`, and a non-const assertion would just
-    // restate the literal.
-    const _: () = assert!(ON_DEMAND_PROBE_COUNT > 0);
-
-    #[test]
-    fn probe_outcome_running_with_no_error_when_every_ask_succeeded() {
-        assert_eq!(probe_outcome(3, 0, None), ("running", None));
-    }
-
-    #[test]
-    fn probe_outcome_running_with_error_text_when_some_asks_failed() {
-        let (state, last_error) = probe_outcome(2, 1, Some("chat x: boom".to_owned()));
-        assert_eq!(state, "running");
-        assert_eq!(last_error.as_deref(), Some("chat x: boom"));
-    }
-
-    #[test]
-    fn probe_outcome_drops_stale_failure_text_when_none_actually_failed() {
-        // `last_failure` can only be `Some` when `failed > 0` in the real call
-        // site, but the helper itself must not report an error state's text
-        // on a fully successful run if ever called with mismatched counts.
-        let (state, last_error) = probe_outcome(3, 0, Some("stale".to_owned()));
-        assert_eq!(state, "running");
-        assert_eq!(last_error, None);
-    }
-
-    #[test]
-    fn probe_outcome_errors_with_last_failure_text_when_nothing_was_asked() {
-        let (state, last_error) = probe_outcome(0, 1, Some("chat y: invalid JID".to_owned()));
-        assert_eq!(state, "error");
-        assert_eq!(last_error.as_deref(), Some("chat y: invalid JID"));
-    }
-
-    #[test]
-    fn probe_outcome_errors_with_fallback_text_when_nothing_was_asked_or_failed() {
-        let (state, last_error) = probe_outcome(0, 0, None);
-        assert_eq!(state, "error");
-        let message = last_error.expect("a fallback explanation is always set");
-        assert!(
-            message.contains("no stored chat had an archived message"),
-            "{message}"
         );
     }
 

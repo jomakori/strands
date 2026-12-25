@@ -446,6 +446,23 @@ pub trait WhatsAppSession: Send + Sync {
     /// Stop the client without unlinking, returning the session bytes the
     /// server keeps encrypted in `connector_secrets`.
     fn park(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, WhatsAppError>>;
+
+    /// Select a chat for history backfill: enqueue or resume its durable job
+    /// and page older messages in the background. No UI route calls this yet
+    /// (STRD-96); sessions without the engine refuse it rather than pretend.
+    fn select_backfill_chat(
+        &self,
+        _identity_id: &str,
+        _chat_jid: &str,
+    ) -> BoxFuture<'_, Result<(), WhatsAppError>> {
+        Box::pin(async { Err(WhatsAppError::NotConfigured) })
+    }
+
+    /// Stop requesting further pages for a chat. A page already in flight is
+    /// allowed to land; the next page waits for a fresh selection.
+    fn deselect_backfill_chat(&self, _identity_id: &str) -> BoxFuture<'_, Result<(), WhatsAppError>> {
+        Box::pin(async { Err(WhatsAppError::NotConfigured) })
+    }
 }
 
 /// Opens per-user sessions. Production backs this with `whatsapp-rust`;
