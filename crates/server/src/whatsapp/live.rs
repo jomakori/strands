@@ -43,8 +43,7 @@ use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use whatsapp_rust::waproto::whatsapp::message::peer_data_operation_request_response_message::peer_data_operation_result::FullHistorySyncOnDemandResponseCode;
 
 use super::backfill::{
-    BackfillBridge, BackfillEngine, BackfillPageRequest, PageDelivery, PageOutcome,
-    PageWaiter,
+    BackfillBridge, BackfillEngine, BackfillPageRequest, PageDelivery, PageOutcome, PageWaiter,
 };
 use super::bridge::{
     BufferedMessage, ChatSummary, GroupMember, Jid, LinkState, MediaKind, PairingCode,
@@ -499,7 +498,10 @@ impl LiveBackfillBridge {
     }
 
     fn set_client(&self, client: &Arc<Client>) {
-        *self.client.lock().expect("backfill client is never poisoned") = Some(Arc::clone(client));
+        *self
+            .client
+            .lock()
+            .expect("backfill client is never poisoned") = Some(Arc::clone(client));
     }
 
     /// Drop every outstanding page waiter. A disconnected link cannot answer
@@ -597,12 +599,15 @@ impl BackfillBridge for LiveBackfillBridge {
                 .expect("backfill client is never poisoned")
                 .clone()
                 .ok_or(WhatsAppError::NotLinked)?;
-            let chat_jid = request.chat_jid.parse::<whatsapp_rust::Jid>().map_err(|error| {
-                WhatsAppError::Transport(format!(
-                    "invalid backfill chat JID {}: {error}",
-                    request.chat_jid
-                ))
-            })?;
+            let chat_jid = request
+                .chat_jid
+                .parse::<whatsapp_rust::Jid>()
+                .map_err(|error| {
+                    WhatsAppError::Transport(format!(
+                        "invalid backfill chat JID {}: {error}",
+                        request.chat_jid
+                    ))
+                })?;
             let message_id = MessageId::new(&request.request_id).map_err(|error| {
                 WhatsAppError::Transport(format!(
                     "invalid backfill request id {}: {error}",
@@ -639,9 +644,10 @@ impl BackfillBridge for LiveBackfillBridge {
                     "history page request failed: {error}"
                 )));
             }
-            Ok(Box::pin(async move {
-                receiver.await.unwrap_or(PageOutcome::Disconnected)
-            }) as PageWaiter)
+            Ok(
+                Box::pin(async move { receiver.await.unwrap_or(PageOutcome::Disconnected) })
+                    as PageWaiter,
+            )
         })
     }
 
@@ -952,10 +958,7 @@ impl WhatsAppSession for LiveSession {
         let identity_id = identity_id.to_owned();
         let chat_jid = chat_jid.to_owned();
         Box::pin(async move {
-            let backfill = self
-                .backfill
-                .as_ref()
-                .ok_or(WhatsAppError::NotConfigured)?;
+            let backfill = self.backfill.as_ref().ok_or(WhatsAppError::NotConfigured)?;
             backfill
                 .engine
                 .select_chat(self.user_id, &identity_id, &chat_jid)
@@ -972,10 +975,7 @@ impl WhatsAppSession for LiveSession {
     ) -> BoxFuture<'_, Result<(), WhatsAppError>> {
         let identity_id = identity_id.to_owned();
         Box::pin(async move {
-            let backfill = self
-                .backfill
-                .as_ref()
-                .ok_or(WhatsAppError::NotConfigured)?;
+            let backfill = self.backfill.as_ref().ok_or(WhatsAppError::NotConfigured)?;
             backfill
                 .engine
                 .deselect_chat(self.user_id, &identity_id)
@@ -1280,8 +1280,7 @@ impl SessionFactory for LiveFactory {
                                 backfill.bridge.forget_page(&page_session);
                             }
                         }
-                        if let (Some(backfill), Some(delivery)) =
-                            (&history_backfill, page_delivery)
+                        if let (Some(backfill), Some(delivery)) = (&history_backfill, page_delivery)
                         {
                             backfill.bridge.deliver(&page_session, delivery);
                         }
