@@ -1030,7 +1030,8 @@ pub async fn retry_backfill_job(
     identity_id: &str,
 ) -> Result<Option<BackfillJob>, AppError> {
     let row = sqlx::query_as::<_, BackfillJobRow>(
-        "UPDATE whatsapp_backfill_jobs SET state = 'queued', updated_at = now() \
+        "UPDATE whatsapp_backfill_jobs SET state = 'queued', last_error = NULL, \
+           updated_at = now() \
          WHERE user_id = $1 AND identity_id = $2 AND state IN ('paused', 'error') \
          RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
                    cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
