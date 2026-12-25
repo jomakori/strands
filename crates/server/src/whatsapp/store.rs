@@ -1129,22 +1129,27 @@ pub async fn pause_backfill_job(
     Ok(row.map(backfill_job_from_row))
 }
 
-/// Mark a job complete.
+/// Mark a job complete, recording the terminal reason (if any) in `last_error`.
+///
+/// A completed row keeps the reason inspectable without a new column: `None`
+/// clears any prior error, `Some(reason)` records why paging stopped.
 pub async fn complete_backfill_job(
     pool: &PgPool,
     user_id: Uuid,
     identity_id: &str,
+    reason: Option<&str>,
 ) -> Result<Option<BackfillJob>, AppError> {
     let row = sqlx::query_as::<_, BackfillJobRow>(
-        "UPDATE whatsapp_backfill_jobs SET state = 'completed', last_error = NULL, \
+        "UPDATE whatsapp_backfill_jobs SET state = 'completed', last_error = $3, \
            completed_at = now(), updated_at = now() \
          WHERE user_id = $1 AND identity_id = $2 \
          RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
-         cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
-         updated_at, started_at, completed_at",
+                   cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+                   updated_at, started_at, completed_at",
     )
     .bind(user_id)
     .bind(identity_id)
+    .bind(reason)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(backfill_job_from_row))

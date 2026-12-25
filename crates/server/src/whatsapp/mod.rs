@@ -5,6 +5,7 @@
 //! list until the user has picked a subset; only `import` writes notes, and it
 //! writes for allowlisted chats alone.
 
+pub mod backfill;
 pub mod bridge;
 pub mod history;
 pub mod identity;
