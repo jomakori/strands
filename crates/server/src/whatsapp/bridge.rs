@@ -460,7 +460,10 @@ pub trait WhatsAppSession: Send + Sync {
 
     /// Stop requesting further pages for a chat. A page already in flight is
     /// allowed to land; the next page waits for a fresh selection.
-    fn deselect_backfill_chat(&self, _identity_id: &str) -> BoxFuture<'_, Result<(), WhatsAppError>> {
+    fn deselect_backfill_chat(
+        &self,
+        _identity_id: &str,
+    ) -> BoxFuture<'_, Result<(), WhatsAppError>> {
         Box::pin(async { Err(WhatsAppError::NotConfigured) })
     }
 }

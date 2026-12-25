@@ -36,8 +36,8 @@ use strands_core::UserId;
 
 use super::bridge::{BufferedMessage, WhatsAppError};
 use super::store::{self, BackfillJob, BackfillPageAdvance, HistoryCursor};
-use crate::error::AppError;
 use crate::auth::identity::BoxFuture;
+use crate::error::AppError;
 
 /// Messages requested per on-demand history page. This is the per-request
 /// ask count only; there is deliberately no cap on how many pages a job may
@@ -186,7 +186,10 @@ pub(crate) fn evaluate_page(
     } else if oldest_older.is_none() {
         Some("completed: page added no strictly older distinct message".to_owned())
     } else if added == 0 {
-        Some("completed: page added no new strictly older messages (all already archived)".to_owned())
+        Some(
+            "completed: page added no new strictly older messages (all already archived)"
+                .to_owned(),
+        )
     } else {
         None
     };
@@ -267,7 +270,11 @@ impl BackfillEngine {
     }
 
     /// Engine with an explicit page timeout, for deterministic tests.
-    pub fn with_timeout(pool: PgPool, bridge: Arc<dyn BackfillBridge>, timeout: Duration) -> Arc<Self> {
+    pub fn with_timeout(
+        pool: PgPool,
+        bridge: Arc<dyn BackfillBridge>,
+        timeout: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             pool,
             bridge,
@@ -384,8 +391,7 @@ impl BackfillEngine {
         if let Some((_cursor_jid, cursor)) = job.cursor() {
             return Ok(Some(cursor));
         }
-        let mut oldest =
-            store::oldest_history_message_per_chat(&self.pool, user_id).await?;
+        let mut oldest = store::oldest_history_message_per_chat(&self.pool, user_id).await?;
         Ok(oldest.remove(&job.current_jid))
     }
 
@@ -488,8 +494,7 @@ impl BackfillEngine {
         }
 
         if let Some(reason) = &evaluation.stop_reason {
-            store::complete_backfill_job(&self.pool, user_id, &identity_id, Some(reason))
-                .await?;
+            store::complete_backfill_job(&self.pool, user_id, &identity_id, Some(reason)).await?;
             self.clear_paused(user_id, &identity_id);
             return Ok(true);
         }
@@ -556,7 +561,10 @@ mod tests {
         );
         assert_eq!(with_older.added, 1);
         assert_eq!(
-            with_older.oldest_older.as_ref().map(|point| point.message_id.as_str()),
+            with_older
+                .oldest_older
+                .as_ref()
+                .map(|point| point.message_id.as_str()),
             Some("M1"),
             "the strictly older id becomes the next anchor"
         );
@@ -630,7 +638,10 @@ mod tests {
             },
         );
 
-        assert_eq!(evaluation.added, 1, "the landed page still counts its new message");
+        assert_eq!(
+            evaluation.added, 1,
+            "the landed page still counts its new message"
+        );
         assert!(
             evaluation
                 .stop_reason
