@@ -705,7 +705,6 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
                                                                 class: "wa-row-backfill",
                                                                 "data-testid": "wa-row-backfill",
                                                                 "data-state": "{chat.backfill.state}",
-                                                                onclick: move |event| event.stop_propagation(),
                                                                 if chat.messages.total == 0 && !chat.allowed {
                                                                     p {
                                                                         class: "wa-row-backfill-hint",
