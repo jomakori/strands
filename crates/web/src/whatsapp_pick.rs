@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
+use gloo_timers::future::TimeoutFuture;
 use strands_api_types::{
     ImportJobAccepted, WhatsAppChatIdentity, WhatsAppChatMember, WhatsAppLinkState,
     WhatsAppMembers, WhatsAppMembersState, WhatsAppMessageCount, WhatsAppStatus,
@@ -69,6 +70,49 @@ fn fetch_members(mut boards: Signal<HashMap<String, MemberBoard>>, chat_id: Stri
             }
             Err(error) => {
                 board.error = Some(state::describe(&error));
+            }
+        }
+    });
+}
+
+/// Resume one chat's paused or errored backfill job. Loops never happen here
+/// (unlike the allowlist save): a retry click is a single request, and a
+/// second click while one is in flight is blocked by the `retrying` set.
+fn retry_backfill(
+    identity: String,
+    mut retrying: Signal<HashSet<String>>,
+    mut retry_errors: Signal<HashMap<String, String>>,
+    onchanged: EventHandler<()>,
+) {
+    if retrying().contains(&identity) {
+        return;
+    }
+    {
+        let mut set = retrying();
+        set.insert(identity.clone());
+        retrying.set(set);
+    }
+    {
+        let mut errors = retry_errors();
+        errors.remove(&identity);
+        retry_errors.set(errors);
+    }
+    spawn(async move {
+        let outcome = api::whatsapp_backfill_retry(identity.clone()).await;
+        {
+            let mut set = retrying();
+            set.remove(&identity);
+            retrying.set(set);
+        }
+        match outcome {
+            Ok(_) => onchanged.call(()),
+            Err(error) => {
+                let mut errors = retry_errors();
+                errors.insert(
+                    identity,
+                    format!("Could not retry backfill ({}).", state::describe(&error)),
+                );
+                retry_errors.set(errors);
             }
         }
     });
@@ -225,6 +269,22 @@ pub fn WhatsAppPickOnly() -> Element {
         api::whatsapp_status().await
     });
 
+    // Re-fetch status every ~2.5s while any chat's backfill job is still
+    // queued or running; stops scheduling once none are (next render resets).
+    use_future(move || async move {
+        loop {
+            TimeoutFuture::new(2_500).await;
+            let active = status
+                .read()
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(any_backfill_active);
+            if active {
+                attempt += 1;
+            }
+        }
+    });
+
     rsx! {
         div { class: "app",
             header { class: "top-row",
@@ -335,6 +395,11 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
     let mut accepted = use_signal(|| None::<ImportJobAccepted>);
     let progress = use_context::<WhatsAppImport>();
     let mut boards = use_signal(HashMap::<String, MemberBoard>::new);
+    // Per-chat retry state for the backfill block (ticket STRD-97): which
+    // identities currently have a retry request in flight, and the last
+    // retry failure text per identity (cleared on the next attempt).
+    let retrying = use_signal(HashSet::<String>::new);
+    let retry_errors = use_signal(HashMap::<String, String>::new);
 
     let base = status.clone();
     let snapshot = match add_answer() {
@@ -624,10 +689,121 @@ fn ChatPicker(status: WhatsAppStatus, onchanged: EventHandler<()>) -> Element {
                                                         class: "sub",
                                                         "data-testid": "wa-chat-messages",
                                                         title: format!("{} imported", chat.messages.imported),
-                                                        "{messages_label(&chat.messages)}"
+                                                        "{messages_hint(&chat)}"
                                                     }
                                                     if chat.buffered_messages > 0 {
                                                         span { class: "sub", "data-testid": "wa-chat-waiting", "{chat.buffered_messages} waiting" }
+                                                    }
+                                                }
+                                                if should_show_backfill(&chat) {
+                                                    {
+                                                        let retry_identity = chat.id.clone();
+                                                        let is_retrying = retrying().contains(&retry_identity);
+                                                        let retry_failure = retry_errors().get(&retry_identity).cloned();
+                                                        rsx! {
+                                                            div {
+                                                                class: "wa-row-backfill",
+                                                                "data-testid": "wa-row-backfill",
+                                                                "data-state": "{chat.backfill.state}",
+                                                                onclick: move |event| event.stop_propagation(),
+                                                                if chat.messages.total == 0 && !chat.allowed {
+                                                                    p {
+                                                                        class: "wa-row-backfill-hint",
+                                                                        "data-testid": "wa-backfill-hint",
+                                                                        "Select this chat to backfill its history"
+                                                                    }
+                                                                } else {
+                                                                match chat.backfill.state.as_str() {
+                                                                    "running" | "queued" => rsx! {
+                                                                        div { class: "wa-row-backfill-line",
+                                                                            span {
+                                                                                class: "wa-row-backfill-title",
+                                                                                "data-testid": "wa-backfill-title",
+                                                                                if chat.backfill.state == "running" {
+                                                                                    "Backfilling older messages…"
+                                                                                } else {
+                                                                                    "Queued to backfill older messages…"
+                                                                                }
+                                                                            }
+                                                                            span {
+                                                                                class: "wa-row-backfill-meta",
+                                                                                "data-testid": "wa-backfill-meta",
+                                                                                "Page {chat.backfill.pages} · {chat.backfill.added} added"
+                                                                            }
+                                                                        }
+                                                                        div { class: "wa-row-backfill-track", "aria-hidden": "true",
+                                                                            div { class: "wa-row-backfill-fill" }
+                                                                        }
+                                                                    },
+                                                                    "completed" => rsx! {
+                                                                        div { class: "wa-row-backfill-line",
+                                                                            span {
+                                                                                class: "wa-row-backfill-done",
+                                                                                "data-testid": "wa-backfill-title",
+                                                                                "✓ History up to date"
+                                                                            }
+                                                                            span {
+                                                                                class: "wa-row-backfill-meta",
+                                                                                "data-testid": "wa-backfill-meta",
+                                                                                "{chat.backfill.added} added · {chat.backfill.pages} pages"
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    "error" | "paused" => {
+                                                                        let message = chat
+                                                                            .backfill
+                                                                            .last_error
+                                                                            .clone()
+                                                                            .unwrap_or_else(|| "the backfill stopped".to_owned());
+                                                                        let click_identity = retry_identity.clone();
+                                                                        rsx! {
+                                                                            div { class: "wa-row-backfill-line",
+                                                                                span {
+                                                                                    class: "wa-row-backfill-error",
+                                                                                    "data-testid": "wa-backfill-title",
+                                                                                    "Backfill paused: {message}"
+                                                                                }
+                                                                                span {
+                                                                                    class: "wa-row-backfill-meta",
+                                                                                    "data-testid": "wa-backfill-meta",
+                                                                                    "{chat.backfill.added} added"
+                                                                                }
+                                                                            }
+                                                                            p {
+                                                                                class: "wa-row-backfill-note",
+                                                                                "data-testid": "wa-backfill-note",
+                                                                                "Older pages kept. Nothing already imported was removed."
+                                                                            }
+                                                                            button {
+                                                                                class: "button wa-row-backfill-retry",
+                                                                                r#type: "button",
+                                                                                "data-testid": "wa-backfill-retry",
+                                                                                disabled: is_retrying,
+                                                                                onclick: move |event| {
+                                                                                    event.stop_propagation();
+                                                                                    retry_backfill(
+                                                                                        click_identity.clone(),
+                                                                                        retrying,
+                                                                                        retry_errors,
+                                                                                        onchanged,
+                                                                                    );
+                                                                                },
+                                                                                if is_retrying { "Retrying…" } else { "Retry backfill" }
+                                                                            }
+                                                                            if let Some(failure) = retry_failure.clone() {
+                                                                                p {
+                                                                                    class: "load-error-text",
+                                                                                    "data-testid": "wa-backfill-retry-error",
+                                                                                    "{failure}"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    _ => rsx! {},
+                                                                }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1007,6 +1183,32 @@ fn messages_label(messages: &WhatsAppMessageCount) -> String {
     } else {
         format!("{} messages", messages.total)
     }
+}
+
+/// The counter shown beside a chat row (ticket STRD-97): the same `N
+/// messages[ · M pending]` text as `messages_label`, kept as its own name
+/// because the row renders it from the whole chat rather than the count
+/// alone — a zero-message chat still reads "0 messages" and stays visible.
+fn messages_hint(chat: &WhatsAppChatIdentity) -> String {
+    messages_label(&chat.messages)
+}
+
+/// Whether a row carries a backfill block at all: a selected (allowed) chat
+/// shows its job's live state, and a chat with no messages yet — which has
+/// no job to report on because selecting it is what starts one — gets a
+/// nudge to select it instead of an empty row.
+fn should_show_backfill(chat: &WhatsAppChatIdentity) -> bool {
+    chat.allowed || chat.messages.total == 0
+}
+
+/// Whether any chat's backfill job is still progressing, i.e. worth polling
+/// `whatsapp_status` for. Completed/paused/error/idle jobs need no polling —
+/// the next user action (retry, selection change) already refreshes status.
+fn any_backfill_active(status: &WhatsAppStatus) -> bool {
+    status
+        .chats
+        .iter()
+        .any(|chat| matches!(chat.backfill.state.as_str(), "queued" | "running"))
 }
 
 fn members_label(count: usize) -> String {

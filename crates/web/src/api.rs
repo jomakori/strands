@@ -19,8 +19,8 @@ use strands_api_types::{
     EditSummaryRequest, GenerateSummaryRequest, ImportJob, ImportJobAccepted, JudgeLinksResponse,
     LinkSummary, NewTag, NewThread, PhotoPickResult, PhotoSession, PlaceDetail, Profile,
     SearchResult, SummaryHistory, SummaryVersion, TagDetail, TagSummary, ThreadDetail,
-    ThreadSummary, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppImportReport, WhatsAppMembers,
-    WhatsAppMembersRequest, WhatsAppPairRequest, WhatsAppStatus,
+    ThreadSummary, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppBackfillRetry, WhatsAppImportReport,
+    WhatsAppMembers, WhatsAppMembersRequest, WhatsAppPairRequest, WhatsAppStatus,
 };
 use uuid::Uuid;
 
@@ -317,6 +317,20 @@ pub async fn whatsapp_chat_members(jid: String) -> Result<WhatsAppMembers, ApiEr
 /// anything absent stops being imported, and an unknown jid answers 400.
 pub async fn whatsapp_set_allowlist(jids: Vec<String>) -> Result<WhatsAppStatus, ApiError> {
     put_json_reason("/api/v1/whatsapp/allowlist", &WhatsAppAllowlist { jids }).await
+}
+
+/// `POST /api/v1/whatsapp/backfill/retry` — resume one chat's paused or
+/// errored backfill job from its saved cursor, keeping the server's own
+/// refusal sentence (e.g. "unknown chat") rather than a bare status.
+pub async fn whatsapp_backfill_retry(identity: String) -> Result<WhatsAppStatus, ApiError> {
+    post_json_reason(
+        "/api/v1/whatsapp/backfill/retry",
+        &WhatsAppBackfillRetry {
+            identity: Some(identity),
+            jid: None,
+        },
+    )
+    .await
 }
 
 /// `POST /api/v1/whatsapp/import` — enqueue the allowlisted backlog and return
