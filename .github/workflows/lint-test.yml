@@ -150,6 +150,11 @@ jobs:
           STRANDS_TEST_REQUIRE_DB: "1"
         run: cargo test --package strands-server --test connector_items_endpoints --test import_jobs
 
+      - name: Run the WhatsApp backfill API acceptance tests
+        env:
+          STRANDS_TEST_REQUIRE_DB: "1"
+        run: cargo test --package strands-server --test whatsapp_import
+
       - name: Run the staging demo mode acceptance tests
         env:
           STRANDS_TEST_REQUIRE_DB: "1"

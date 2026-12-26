@@ -476,6 +476,8 @@ impl Accumulator {
             // Counts come from the ledger query, never from this pure merge.
             messages: WhatsAppMessageCount::default(),
             members,
+            // Attached by the route from the user's durable backfill jobs.
+            backfill: Default::default(),
         }
     }
 }

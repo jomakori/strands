@@ -24,9 +24,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use strands_api_types::{
     ImportJobAccepted, WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist,
-    WhatsAppChatIdentity, WhatsAppEnrichment, WhatsAppHistorySync, WhatsAppImportReport,
-    WhatsAppLinkState, WhatsAppMembers, WhatsAppMembersRequest, WhatsAppMembersState,
-    WhatsAppPairRequest, WhatsAppStatus,
+    WhatsAppBackfillRetry, WhatsAppChatBackfill, WhatsAppChatIdentity, WhatsAppEnrichment,
+    WhatsAppHistorySync, WhatsAppImportReport, WhatsAppLinkState, WhatsAppMembers,
+    WhatsAppMembersRequest, WhatsAppMembersState, WhatsAppPairRequest, WhatsAppStatus,
 };
 use strands_core::UserId;
 use uuid::Uuid;
@@ -48,6 +48,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/whatsapp/qr.svg", get(qr_image))
         .route("/api/v1/whatsapp/pair", post(pair))
         .route("/api/v1/whatsapp/allowlist", put(set_allowlist))
+        .route("/api/v1/whatsapp/backfill/retry", post(retry_backfill))
         .route("/api/v1/whatsapp/import", post(import))
         .route("/api/v1/whatsapp/sync", post(sync_now))
         .route("/api/v1/whatsapp/disconnect", post(disconnect))
@@ -195,7 +196,95 @@ async fn set_allowlist(
     let allowlist = AllowList::parse(body.jids.iter().map(String::as_str))
         .map_err(|error| AppError::BadRequest(format!("not a WhatsApp JID: {error}")))?;
     let row = store::connector(&state.pool, user.id).await?;
+    let previous = row.allowlist.clone();
     store::save_allowlist(&state.pool, row.id, &allowlist).await?;
+    sync_backfill_selection(&state, user.id, &previous, &allowlist).await?;
+    Ok(Json(build_status(&state, user.id).await?))
+}
+
+/// Resume one chat's paused or errored backfill job from its saved cursor.
+async fn retry_backfill(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Json(body): Json<WhatsAppBackfillRetry>,
+) -> Result<Json<WhatsAppStatus>, AppError> {
+    let identity = body
+        .identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let jid = body
+        .jid
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if identity.is_none() && jid.is_none() {
+        return Err(AppError::BadRequest(
+            "name a chat identity or JID to retry its backfill".to_owned(),
+        ));
+    }
+
+    let row = store::connector(&state.pool, user.id).await?;
+    let session = state.whatsapp.session(user.id);
+    let live = session
+        .as_ref()
+        .map(|session| session.chats())
+        .unwrap_or_default();
+    let buffered = session
+        .as_ref()
+        .map(|session| session.peek())
+        .unwrap_or_default();
+    let identities =
+        directory_identities_for(&state.pool, user.id, &row.allowlist, &live, &buffered, true)
+            .await?;
+    let jobs = store::backfill_jobs(&state.pool, user.id).await?;
+
+    let identity_id = identities
+        .iter()
+        .find(|candidate| {
+            identity.is_some_and(|wanted| candidate.id == wanted)
+                || jid.is_some_and(|wanted| candidate.aliases.iter().any(|alias| alias == wanted))
+        })
+        .map(|candidate| candidate.id.clone())
+        .or_else(|| {
+            jobs.iter()
+                .find(|job| {
+                    identity.is_some_and(|wanted| job.identity_id == wanted)
+                        || jid.is_some_and(|wanted| {
+                            job.current_jid == wanted || job.cursor_jid.as_deref() == Some(wanted)
+                        })
+                })
+                .map(|job| job.identity_id.clone())
+        })
+        .ok_or(AppError::NotFound)?;
+    let Some(job) = jobs.iter().find(|job| job.identity_id == identity_id) else {
+        return Err(AppError::NotFound);
+    };
+    let current_jid = job.current_jid.clone();
+    let resumed = match job.state.as_str() {
+        "paused" | "error" => store::retry_backfill_job(&state.pool, user.id, &identity_id)
+            .await?
+            .ok_or(AppError::NotFound)?,
+        _ => job.clone(),
+    };
+    if let Some(session) = session
+        .as_ref()
+        .filter(|session| session.state().is_linked())
+    {
+        match session
+            .select_backfill_chat(&identity_id, &resumed.current_jid)
+            .await
+        {
+            Ok(()) | Err(WhatsAppError::NotConfigured) => {}
+            Err(error) => tracing::warn!(
+                %user.id,
+                %identity_id,
+                %current_jid,
+                %error,
+                "whatsapp backfill retry could not resume the live session"
+            ),
+        }
+    }
     Ok(Json(build_status(&state, user.id).await?))
 }
 
@@ -210,15 +299,11 @@ async fn import(
             "Pick at least one chat before importing".to_owned(),
         ));
     }
-    let session = state.whatsapp.session(user.id);
-    let live = session
-        .as_ref()
-        .map(|session| session.chats())
-        .unwrap_or_default();
-    let buffered = session
-        .as_ref()
-        .map(|session| session.peek())
-        .unwrap_or_default();
+    let session = state.whatsapp.session(user.id).ok_or_else(|| {
+        AppError::BadRequest("no WhatsApp link is open: pair a phone first".to_owned())
+    })?;
+    let live = session.chats();
+    let buffered = session.peek();
     let identities =
         directory_identities(&state.pool, user.id, &row, &live, &buffered, true).await?;
     let item_keys: Vec<String> = identities
@@ -291,7 +376,7 @@ async fn add_chat(
 ) -> Result<Json<WhatsAppStatus>, AppError> {
     let jid = parse_number(&body.number)?;
     let row = store::connector(&state.pool, user.id).await?;
-    let mut allowlist = row.allowlist;
+    let mut allowlist = row.allowlist.clone();
     allowlist.insert(jid.clone());
     store::save_allowlist(&state.pool, row.id, &allowlist).await?;
     let display_name = body
@@ -307,7 +392,136 @@ async fn add_chat(
         },
     )
     .await?;
+    sync_backfill_selection(&state, user.id, &row.allowlist, &allowlist).await?;
     Ok(Json(build_status(&state, user.id).await?))
+}
+
+/// Start newly selected chats' backfill jobs and pause deselected ones.
+///
+/// Durable job rows are the source of truth, so selection works even when no
+/// live session is open; a linked session is only kicked to page right now.
+async fn sync_backfill_selection(
+    state: &AppState,
+    user_id: Uuid,
+    previous: &AllowList,
+    current: &AllowList,
+) -> Result<(), AppError> {
+    let session = state.whatsapp.session(user_id);
+    let live = session
+        .as_ref()
+        .map(|session| session.chats())
+        .unwrap_or_default();
+    let buffered = session
+        .as_ref()
+        .map(|session| session.peek())
+        .unwrap_or_default();
+    let before =
+        directory_identities_for(&state.pool, user_id, previous, &live, &buffered, true).await?;
+    let after =
+        directory_identities_for(&state.pool, user_id, current, &live, &buffered, true).await?;
+    let before_allowed: std::collections::HashSet<&str> = before
+        .iter()
+        .filter(|identity| identity.allowed)
+        .map(|identity| identity.id.as_str())
+        .collect();
+    let known: std::collections::HashSet<&str> =
+        live.iter().map(|chat| chat.jid.as_str()).collect();
+    let stored = store::chats(&state.pool, user_id).await?;
+    let known: std::collections::HashSet<&str> = known
+        .into_iter()
+        .chain(stored.iter().map(|chat| chat.jid.as_str()))
+        .collect();
+    let jobs = store::backfill_jobs(&state.pool, user_id).await?;
+    let after_allowed: std::collections::HashSet<&str> = after
+        .iter()
+        .filter(|identity| identity.allowed)
+        .map(|identity| identity.id.as_str())
+        .collect();
+
+    for identity in after.iter().filter(|identity| identity.allowed) {
+        let newly_selected = !before_allowed.contains(identity.id.as_str());
+        let job = jobs.iter().find(|job| job.identity_id == identity.id);
+        if !newly_selected
+            && !matches!(
+                job.map(|job| job.state.as_str()),
+                Some("queued" | "running")
+            )
+        {
+            continue;
+        }
+        let chat_jid = choose_backfill_jid(identity, job, &known);
+        let job =
+            store::enqueue_backfill_job(&state.pool, user_id, &identity.id, &chat_jid).await?;
+        if matches!(job.state.as_str(), "paused" | "error") {
+            store::retry_backfill_job(&state.pool, user_id, &identity.id).await?;
+        }
+        if let Some(session) = session
+            .as_ref()
+            .filter(|session| session.state().is_linked())
+        {
+            let jid = if job.state == "queued" {
+                chat_jid.as_str()
+            } else {
+                job.current_jid.as_str()
+            };
+            match session.select_backfill_chat(&identity.id, jid).await {
+                Ok(()) | Err(WhatsAppError::NotConfigured) => {}
+                Err(error) => tracing::warn!(
+                    %user_id,
+                    identity_id = %identity.id,
+                    %error,
+                    "whatsapp backfill selection could not start the live session"
+                ),
+            }
+        }
+    }
+
+    for identity in before
+        .iter()
+        .filter(|identity| identity.allowed && !after_allowed.contains(identity.id.as_str()))
+    {
+        store::pause_backfill_job(&state.pool, user_id, &identity.id).await?;
+        if let Some(session) = session
+            .as_ref()
+            .filter(|session| session.state().is_linked())
+        {
+            match session.deselect_backfill_chat(&identity.id).await {
+                Ok(()) | Err(WhatsAppError::NotConfigured) => {}
+                Err(error) => tracing::warn!(
+                    %user_id,
+                    identity_id = %identity.id,
+                    %error,
+                    "whatsapp backfill deselection could not stop the live session"
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pick the alias JID a new job should page: a known chat alias, phone-number
+/// form first, else the identity's first alias.
+fn choose_backfill_jid(
+    identity: &WhatsAppChatIdentity,
+    job: Option<&store::BackfillJob>,
+    known: &std::collections::HashSet<&str>,
+) -> String {
+    if let Some(job) = job {
+        return job.current_jid.clone();
+    }
+    identity
+        .aliases
+        .iter()
+        .filter(|alias| known.contains(alias.as_str()))
+        .min_by_key(|alias| (!alias.ends_with("@s.whatsapp.net"), alias.as_str()))
+        .or_else(|| {
+            identity
+                .aliases
+                .iter()
+                .min_by_key(|alias| (!alias.ends_with("@s.whatsapp.net"), alias.as_str()))
+        })
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Return a group's on-demand roster, served from the 24-hour cache when fresh
@@ -610,26 +824,35 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
         store::save_chats(&state.pool, user_id, &live).await?;
         should_refresh = true;
     }
-    let directory: Vec<DirectoryChat> = if live.is_empty() {
-        stored
-            .iter()
-            .map(|chat| DirectoryChat {
+    // Every known chat stays listed: stored chats survive a missing live entry
+    // and a live entry refreshes the stored one, never dropping it.
+    let mut directory: Vec<DirectoryChat> = stored
+        .iter()
+        .map(|chat| DirectoryChat {
+            jid: chat.jid.clone(),
+            display_name: chat.display_name.clone(),
+            is_group: chat.is_group,
+            allowed: row.allowlist.permits(&chat.jid),
+        })
+        .collect();
+    for chat in &live {
+        if let Some(existing) = directory
+            .iter_mut()
+            .find(|candidate| candidate.jid == chat.jid)
+        {
+            if chat.display_name.is_some() {
+                existing.display_name = chat.display_name.clone();
+            }
+            existing.is_group = chat.is_group;
+        } else {
+            directory.push(DirectoryChat {
                 jid: chat.jid.clone(),
                 display_name: chat.display_name.clone(),
                 is_group: chat.is_group,
                 allowed: row.allowlist.permits(&chat.jid),
-            })
-            .collect()
-    } else {
-        live.iter()
-            .map(|chat| DirectoryChat {
-                jid: chat.jid.clone(),
-                display_name: chat.display_name.clone(),
-                is_group: chat.is_group,
-                allowed: row.allowlist.permits(&chat.jid),
-            })
-            .collect()
-    };
+            });
+        }
+    }
     let stored_aliases = store::aliases(&state.pool, user_id).await?;
     let aliases: Vec<AliasMapping> = stored_aliases
         .into_iter()
@@ -664,6 +887,30 @@ async fn build_status(state: &AppState, user_id: Uuid) -> Result<WhatsAppStatus,
     let imported = store::imported_messages(&state.pool, user_id).await?;
     let archived = store::archived_messages(&state.pool, user_id).await?;
     identity::apply_message_counts(&mut chats, &imported, &buffered, &archived);
+    // Durable per-chat jobs are attached by identity id, falling back to an
+    // alias match so a job enqueued under one alias reports on the merged row.
+    let jobs = store::backfill_jobs(&state.pool, user_id).await?;
+    for chat in &mut chats {
+        let job = jobs
+            .iter()
+            .find(|job| job.identity_id == chat.id)
+            .or_else(|| {
+                jobs.iter()
+                    .find(|job| chat.aliases.iter().any(|alias| alias == &job.current_jid))
+            });
+        if let Some(job) = job {
+            chat.backfill = WhatsAppChatBackfill {
+                state: job.state.clone(),
+                pages: job.pages.max(0) as usize,
+                added: job.added.max(0) as usize,
+                last_error: if job.state == "error" {
+                    job.last_error.clone()
+                } else {
+                    None
+                },
+            };
+        }
+    }
     let pending = identity::pending_resolution(&directory, &aliases);
     let mut last_error = row.last_error.clone();
     // A stored "connected" with no live session means the process that held the
@@ -740,12 +987,31 @@ async fn directory_identities(
     buffered: &[BufferedMessage],
     include_allowlist: bool,
 ) -> Result<Vec<WhatsAppChatIdentity>, AppError> {
+    directory_identities_for(
+        pool,
+        user_id,
+        &row.allowlist,
+        live,
+        buffered,
+        include_allowlist,
+    )
+    .await
+}
+
+async fn directory_identities_for(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    allowlist: &AllowList,
+    live: &[ChatSummary],
+    buffered: &[BufferedMessage],
+    include_allowlist: bool,
+) -> Result<Vec<WhatsAppChatIdentity>, AppError> {
     let mut by_jid: HashMap<Jid, DirectoryChat> = HashMap::new();
     for chat in store::chats(pool, user_id).await? {
         by_jid.insert(
             chat.jid.clone(),
             DirectoryChat {
-                allowed: row.allowlist.permits(&chat.jid),
+                allowed: allowlist.permits(&chat.jid),
                 jid: chat.jid,
                 display_name: chat.display_name,
                 is_group: chat.is_group,
@@ -756,7 +1022,7 @@ async fn directory_identities(
         by_jid.insert(
             chat.jid.clone(),
             DirectoryChat {
-                allowed: row.allowlist.permits(&chat.jid),
+                allowed: allowlist.permits(&chat.jid),
                 jid: chat.jid.clone(),
                 display_name: chat.display_name.clone(),
                 is_group: chat.is_group,
@@ -767,14 +1033,14 @@ async fn directory_identities(
         by_jid
             .entry(message.jid.clone())
             .or_insert_with(|| DirectoryChat {
-                allowed: row.allowlist.permits(&message.jid),
+                allowed: allowlist.permits(&message.jid),
                 is_group: message.jid.is_group(),
                 jid: message.jid.clone(),
                 display_name: None,
             });
     }
     if include_allowlist {
-        for jid in row.allowlist.jids() {
+        for jid in allowlist.jids() {
             by_jid.entry(jid.clone()).or_insert_with(|| DirectoryChat {
                 allowed: true,
                 is_group: jid.is_group(),
@@ -788,8 +1054,8 @@ async fn directory_identities(
     let aliases: Vec<AliasMapping> = stored_aliases
         .into_iter()
         .map(|alias| AliasMapping {
-            lid_allowed: row.allowlist.permits(&alias.lid_jid),
-            pn_allowed: row.allowlist.permits(&alias.pn_jid),
+            lid_allowed: allowlist.permits(&alias.lid_jid),
+            pn_allowed: allowlist.permits(&alias.pn_jid),
             lid_jid: alias.lid_jid,
             pn_jid: alias.pn_jid,
         })

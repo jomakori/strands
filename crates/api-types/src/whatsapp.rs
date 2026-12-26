@@ -63,6 +63,41 @@ pub struct WhatsAppChatIdentity {
     pub messages: WhatsAppMessageCount,
     /// Group roster summary; the member list is fetched separately.
     pub members: WhatsAppMembers,
+    /// This identity's per-chat history backfill job, if one has ever run.
+    /// Absent (never started) decodes to the idle default via `serde(default)`,
+    /// so older clients/stubs built before this field existed still parse.
+    #[serde(default)]
+    pub backfill: WhatsAppChatBackfill,
+}
+
+/// One chat identity's durable history-backfill progress (ticket STRD-96).
+///
+/// Mirrors `whatsapp_backfill_jobs`, but keyed by identity rather than by a
+/// single JID so a merged alias (LID + resolved phone number) reports one
+/// summary instead of two. An identity with no job yet reports the idle
+/// default — it is never hidden or reset just because nothing has started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhatsAppChatBackfill {
+    /// `idle` (no job yet), `queued`, `running`, `paused`, `error`, or `completed`.
+    pub state: String,
+    /// History pages paged in so far.
+    pub pages: usize,
+    /// Distinct messages this job has archived.
+    pub added: usize,
+    /// Set only while `state` is `error`; cleared by a retry.
+    pub last_error: Option<String>,
+}
+
+impl Default for WhatsAppChatBackfill {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_owned(),
+            pages: 0,
+            added: 0,
+            last_error: None,
+        }
+    }
 }
 
 /// How well an identity's phone number is known.
@@ -217,6 +252,20 @@ pub struct WhatsAppAllowlist {
     pub jids: Vec<String>,
 }
 
+/// `POST /api/v1/whatsapp/backfill/retry`.
+///
+/// Names the chat whose paused or errored backfill job should resume from its
+/// saved cursor. Either the identity id (`pn:...` / `jid:...`) or any of its
+/// alias JIDs selects the same row; both fields default so an older or partial
+/// body still decodes and is then rejected as empty by the handler.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatsAppBackfillRetry {
+    #[serde(default, alias = "identity_id")]
+    pub identity: Option<String>,
+    #[serde(default, alias = "chat_jid")]
+    pub jid: Option<String>,
+}
+
 /// Receipt for `POST /import` and `POST /sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhatsAppImportReport {
@@ -285,11 +334,95 @@ mod tests {
                 total: 7,
             },
             members: WhatsAppMembers::default(),
+            backfill: WhatsAppChatBackfill::default(),
         };
         let json = serde_json::to_string(&chat).expect("serialize");
         let back: WhatsAppChatIdentity = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(chat, back);
         assert!(json.contains("\"identity_state\":\"resolved\""));
+        assert!(json.contains("\"backfill\":{\"state\":\"idle\""));
+    }
+
+    #[test]
+    fn chat_json_without_backfill_decodes_to_the_idle_default() {
+        let legacy = r#"{
+            "id": "pn:15550100",
+            "display_name": "Ana",
+            "is_group": false,
+            "phone_numbers": ["15550100"],
+            "aliases": ["15550100@s.whatsapp.net"],
+            "allowed": true,
+            "identity_state": "resolved",
+            "buffered_messages": 0,
+            "messages": {"imported": 0, "pending": 0, "total": 0},
+            "members": {"state": "unknown", "count": null, "fetched_at": null, "error": null}
+        }"#;
+        let chat: WhatsAppChatIdentity = serde_json::from_str(legacy).expect("legacy decode");
+        assert_eq!(chat.backfill, WhatsAppChatBackfill::default());
+        assert_eq!(chat.backfill.state, "idle");
+        assert_eq!(chat.backfill.pages, 0);
+        assert_eq!(chat.backfill.added, 0);
+        assert_eq!(chat.backfill.last_error, None);
+
+        let partial = r#"{
+            "id": "pn:15550101",
+            "display_name": null,
+            "is_group": false,
+            "phone_numbers": ["15550101"],
+            "aliases": ["15550101@s.whatsapp.net"],
+            "allowed": false,
+            "identity_state": "resolved",
+            "buffered_messages": 0,
+            "messages": {"imported": 0, "pending": 0, "total": 0},
+            "members": {"state": "not_applicable", "count": null, "fetched_at": null, "error": null, "members": []},
+            "backfill": {"state": "error", "last_error": "page timed out"}
+        }"#;
+        let chat: WhatsAppChatIdentity =
+            serde_json::from_str(partial).expect("partial backfill decodes with field defaults");
+        assert_eq!(chat.backfill.state, "error");
+        assert_eq!(chat.backfill.pages, 0);
+        assert_eq!(chat.backfill.added, 0);
+        assert_eq!(chat.backfill.last_error.as_deref(), Some("page timed out"));
+    }
+
+    #[test]
+    fn chat_with_backfill_round_trips_through_json() {
+        let chat = WhatsAppChatIdentity {
+            id: "pn:15550100".to_owned(),
+            display_name: None,
+            is_group: false,
+            phone_numbers: vec!["15550100".to_owned()],
+            aliases: vec!["15550100@s.whatsapp.net".to_owned()],
+            allowed: true,
+            identity_state: IdentityState::Resolved,
+            buffered_messages: 0,
+            messages: WhatsAppMessageCount::default(),
+            members: WhatsAppMembers::default(),
+            backfill: WhatsAppChatBackfill {
+                state: "paused".to_owned(),
+                pages: 3,
+                added: 120,
+                last_error: None,
+            },
+        };
+        let json = serde_json::to_string(&chat).expect("serialize");
+        let back: WhatsAppChatIdentity = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(chat, back);
+        assert!(json.contains("\"pages\":3"));
+        assert!(json.contains("\"added\":120"));
+    }
+
+    #[test]
+    fn backfill_retry_defaults_missing_fields() {
+        let empty: WhatsAppBackfillRetry = serde_json::from_str("{}").expect("empty body");
+        assert_eq!(empty, WhatsAppBackfillRetry::default());
+        let by_jid: WhatsAppBackfillRetry =
+            serde_json::from_str(r#"{"jid":"15550100@s.whatsapp.net"}"#).expect("jid body");
+        assert_eq!(by_jid.identity, None);
+        assert_eq!(by_jid.jid.as_deref(), Some("15550100@s.whatsapp.net"));
+        let by_identity: WhatsAppBackfillRetry =
+            serde_json::from_str(r#"{"identity":"pn:15550100"}"#).expect("identity body");
+        assert_eq!(by_identity.identity.as_deref(), Some("pn:15550100"));
     }
 
     #[test]
@@ -315,6 +448,7 @@ mod tests {
                 buffered_messages: 1,
                 messages: WhatsAppMessageCount::default(),
                 members: WhatsAppMembers::default(),
+                backfill: WhatsAppChatBackfill::default(),
             }],
             last_sync_at: None,
             last_error: None,

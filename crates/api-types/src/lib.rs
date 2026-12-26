@@ -57,8 +57,9 @@ pub use summary::{
 pub use tag::{NewTag, TagDetail, TagSummary};
 pub use thread::{NewThread, ThreadDetail, ThreadSummary};
 pub use whatsapp::{
-    IdentityState, WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppChatIdentity,
-    WhatsAppChatMember, WhatsAppEnrichment, WhatsAppHistorySync, WhatsAppImportReport,
-    WhatsAppLinkState, WhatsAppMembers, WhatsAppMembersRequest, WhatsAppMembersState,
-    WhatsAppMessageCount, WhatsAppPairRequest, WhatsAppStatus,
+    IdentityState, WHATSAPP_DISCLOSURE, WhatsAppAddChat, WhatsAppAllowlist, WhatsAppBackfillRetry,
+    WhatsAppChatBackfill, WhatsAppChatIdentity, WhatsAppChatMember, WhatsAppEnrichment,
+    WhatsAppHistorySync, WhatsAppImportReport, WhatsAppLinkState, WhatsAppMembers,
+    WhatsAppMembersRequest, WhatsAppMembersState, WhatsAppMessageCount, WhatsAppPairRequest,
+    WhatsAppStatus,
 };
