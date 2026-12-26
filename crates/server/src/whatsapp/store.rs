@@ -890,6 +890,289 @@ pub async fn imported_messages(
         .collect())
 }
 
+/// Durable per-identity WhatsApp backfill job and its pagination progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillJob {
+    pub id: Uuid,
+    pub identity_id: String,
+    pub current_jid: String,
+    pub state: String,
+    pub cursor_jid: Option<String>,
+    pub cursor_message_id: Option<String>,
+    pub cursor_from_me: Option<bool>,
+    pub cursor_sent_at: Option<DateTime<Utc>>,
+    pub pages: i32,
+    pub added: i32,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl BackfillJob {
+    /// Last advanced cursor and its alias JID; `None` before the first page.
+    pub fn cursor(&self) -> Option<(String, HistoryCursor)> {
+        let jid = self.cursor_jid.clone()?;
+        let message_id = self.cursor_message_id.clone()?;
+        let from_me = self.cursor_from_me?;
+        let sent_at = self.cursor_sent_at?;
+        Some((
+            jid,
+            HistoryCursor {
+                message_id,
+                from_me,
+                sent_at_ms: sent_at.timestamp_millis(),
+            },
+        ))
+    }
+}
+
+type BackfillJobRow = (
+    Uuid,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+    Option<DateTime<Utc>>,
+    i32,
+    i32,
+    Option<String>,
+    DateTime<Utc>,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
+
+fn backfill_job_from_row(row: BackfillJobRow) -> BackfillJob {
+    let (
+        id,
+        identity_id,
+        current_jid,
+        state,
+        cursor_jid,
+        cursor_message_id,
+        cursor_from_me,
+        cursor_sent_at,
+        pages,
+        added,
+        last_error,
+        created_at,
+        updated_at,
+        started_at,
+        completed_at,
+    ) = row;
+    BackfillJob {
+        id,
+        identity_id,
+        current_jid,
+        state,
+        cursor_jid,
+        cursor_message_id,
+        cursor_from_me,
+        cursor_sent_at,
+        pages,
+        added,
+        last_error,
+        created_at,
+        updated_at,
+        started_at,
+        completed_at,
+    }
+}
+
+/// Every backfill job belonging to one user, most recently touched first.
+pub async fn backfill_jobs(pool: &PgPool, user_id: Uuid) -> Result<Vec<BackfillJob>, AppError> {
+    let rows = sqlx::query_as::<_, BackfillJobRow>(
+        "SELECT id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
+                cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+                updated_at, started_at, completed_at \
+         FROM whatsapp_backfill_jobs \
+         WHERE user_id = $1 ORDER BY updated_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(backfill_job_from_row).collect())
+}
+
+/// Enqueue idempotently, updating only the current alias JID if the job exists.
+pub async fn enqueue_backfill_job(
+    pool: &PgPool,
+    user_id: Uuid,
+    identity_id: &str,
+    current_jid: &str,
+) -> Result<BackfillJob, AppError> {
+    let row = sqlx::query_as::<_, BackfillJobRow>(
+        "INSERT INTO whatsapp_backfill_jobs (id, user_id, identity_id, current_jid, state) \
+         VALUES ($1, $2, $3, $4, 'queued') \
+         ON CONFLICT (user_id, identity_id) DO UPDATE SET \
+           current_jid = EXCLUDED.current_jid, updated_at = now() \
+         RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
+                   cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+                   updated_at, started_at, completed_at",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .bind(identity_id)
+    .bind(current_jid)
+    .fetch_one(pool)
+    .await?;
+    Ok(backfill_job_from_row(row))
+}
+
+/// Requeue a paused or errored job, preserving its cursor and counters.
+pub async fn retry_backfill_job(
+    pool: &PgPool,
+    user_id: Uuid,
+    identity_id: &str,
+) -> Result<Option<BackfillJob>, AppError> {
+    let row = sqlx::query_as::<_, BackfillJobRow>(
+        "UPDATE whatsapp_backfill_jobs SET state = 'queued', last_error = NULL, \
+           updated_at = now() \
+         WHERE user_id = $1 AND identity_id = $2 AND state IN ('paused', 'error') \
+         RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
+                   cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+                   updated_at, started_at, completed_at",
+    )
+    .bind(user_id)
+    .bind(identity_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(backfill_job_from_row))
+}
+
+/// Claim one queued job for this user and mark it running.
+pub async fn claim_next_backfill_job(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<BackfillJob>, AppError> {
+    let row = sqlx::query_as::<_, BackfillJobRow>(
+        "UPDATE whatsapp_backfill_jobs SET state = 'running', \
+           started_at = COALESCE(started_at, now()), updated_at = now() \
+         WHERE id = ( \
+           SELECT id FROM whatsapp_backfill_jobs \
+           WHERE user_id = $1 AND state = 'queued' \
+           ORDER BY updated_at ASC \
+           FOR UPDATE SKIP LOCKED LIMIT 1 \
+         ) \
+         RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
+                   cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+                   updated_at, started_at, completed_at",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(backfill_job_from_row))
+}
+
+/// One landed backfill page's cursor and added-message delta.
+#[derive(Debug, Clone, Copy)]
+pub struct BackfillPageAdvance<'a> {
+    pub cursor_jid: &'a str,
+    pub cursor_message_id: &'a str,
+    pub cursor_from_me: bool,
+    pub cursor_sent_at_ms: i64,
+    pub added_delta: i32,
+}
+
+/// Atomically advance a job's cursor, page count, added count, and clear its error.
+pub async fn advance_backfill_page(
+    pool: &PgPool,
+    user_id: Uuid,
+    identity_id: &str,
+    page: BackfillPageAdvance<'_>,
+) -> Result<Option<BackfillJob>, AppError> {
+    let cursor_sent_at = DateTime::<Utc>::from_timestamp_millis(page.cursor_sent_at_ms)
+        .ok_or_else(|| AppError::BadRequest("backfill cursor timestamp out of range".to_owned()))?;
+    let row = sqlx::query_as::<_, BackfillJobRow>(
+        "UPDATE whatsapp_backfill_jobs SET \
+           cursor_jid = $3, cursor_message_id = $4, cursor_from_me = $5, \
+           cursor_sent_at = $6, pages = pages + 1, added = added + $7, \
+           state = 'running', last_error = NULL, updated_at = now() \
+         WHERE user_id = $1 AND identity_id = $2 \
+         RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
+                   cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+                   updated_at, started_at, completed_at",
+    )
+    .bind(user_id)
+    .bind(identity_id)
+    .bind(page.cursor_jid)
+    .bind(page.cursor_message_id)
+    .bind(page.cursor_from_me)
+    .bind(cursor_sent_at)
+    .bind(page.added_delta)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(backfill_job_from_row))
+}
+
+/// Pause a non-completed job, preserving its cursor and counters.
+pub async fn pause_backfill_job(
+    pool: &PgPool,
+    user_id: Uuid,
+    identity_id: &str,
+) -> Result<Option<BackfillJob>, AppError> {
+    let row = sqlx::query_as::<_, BackfillJobRow>(
+        "UPDATE whatsapp_backfill_jobs SET state = 'paused', updated_at = now() \
+         WHERE user_id = $1 AND identity_id = $2 AND state <> 'completed' \
+         RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
+         cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+         updated_at, started_at, completed_at",
+    )
+    .bind(user_id)
+    .bind(identity_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(backfill_job_from_row))
+}
+
+/// Mark a job complete.
+pub async fn complete_backfill_job(
+    pool: &PgPool,
+    user_id: Uuid,
+    identity_id: &str,
+) -> Result<Option<BackfillJob>, AppError> {
+    let row = sqlx::query_as::<_, BackfillJobRow>(
+        "UPDATE whatsapp_backfill_jobs SET state = 'completed', last_error = NULL, \
+           completed_at = now(), updated_at = now() \
+         WHERE user_id = $1 AND identity_id = $2 \
+         RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
+         cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+         updated_at, started_at, completed_at",
+    )
+    .bind(user_id)
+    .bind(identity_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(backfill_job_from_row))
+}
+
+/// Record a job failure, preserving its cursor and counters.
+pub async fn error_backfill_job(
+    pool: &PgPool,
+    user_id: Uuid,
+    identity_id: &str,
+    message: &str,
+) -> Result<Option<BackfillJob>, AppError> {
+    let row = sqlx::query_as::<_, BackfillJobRow>(
+        "UPDATE whatsapp_backfill_jobs SET state = 'error', last_error = $3, \
+           updated_at = now() \
+         WHERE user_id = $1 AND identity_id = $2 \
+         RETURNING id, identity_id, current_jid, state, cursor_jid, cursor_message_id, \
+         cursor_from_me, cursor_sent_at, pages, added, last_error, created_at, \
+         updated_at, started_at, completed_at",
+    )
+    .bind(user_id)
+    .bind(identity_id)
+    .bind(message)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(backfill_job_from_row))
+}
+
 /// What one write pass did: the notes it inserted, and the messages it
 /// deliberately left out because they carried an attachment and no text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1233,5 +1516,61 @@ mod tests {
         let encoded = BASE64.encode([3u8; 32]);
         assert!(SessionCipher::from_base64(&encoded).is_some());
         assert!(SessionCipher::from_base64("not base64").is_none());
+    }
+
+    fn backfill_job(state: &str) -> BackfillJob {
+        BackfillJob {
+            id: Uuid::from_u128(42),
+            identity_id: "pn:15551230000".to_owned(),
+            current_jid: "15551230000@s.whatsapp.net".to_owned(),
+            state: state.to_owned(),
+            cursor_jid: None,
+            cursor_message_id: None,
+            cursor_from_me: None,
+            cursor_sent_at: None,
+            pages: 0,
+            added: 0,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            started_at: None,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn cursor_is_none_until_a_page_has_landed() {
+        let job = backfill_job("queued");
+        assert!(
+            job.cursor().is_none(),
+            "a freshly enqueued job has nowhere to page from yet"
+        );
+    }
+
+    #[test]
+    fn cursor_is_none_when_any_column_is_still_missing() {
+        // All four cursor columns must be set together.
+        let mut job = backfill_job("running");
+        job.cursor_jid = Some("15551230000@s.whatsapp.net".to_owned());
+        job.cursor_message_id = Some("ABC123".to_owned());
+        job.cursor_from_me = Some(false);
+        // Leave cursor_sent_at unset.
+        assert!(job.cursor().is_none());
+    }
+
+    #[test]
+    fn cursor_reads_back_the_landed_page() {
+        let mut job = backfill_job("running");
+        job.cursor_jid = Some("15551230000@s.whatsapp.net".to_owned());
+        job.cursor_message_id = Some("ABC123".to_owned());
+        job.cursor_from_me = Some(true);
+        job.cursor_sent_at =
+            Some(DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap());
+
+        let (jid, cursor) = job.cursor().expect("all four columns are set");
+        assert_eq!(jid, "15551230000@s.whatsapp.net");
+        assert_eq!(cursor.message_id, "ABC123");
+        assert!(cursor.from_me);
+        assert_eq!(cursor.sent_at_ms, 1_700_000_000_000);
     }
 }
