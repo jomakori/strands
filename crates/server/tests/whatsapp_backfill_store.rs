@@ -203,12 +203,16 @@ async fn state_transitions_preserve_cursor_counts_and_user_scope() {
         .await
         .expect("claim resumed")
         .expect("queued job");
-    let completed = store::complete_backfill_job(&pool, user_a, identity)
+    let completed = store::complete_backfill_job(&pool, user_a, identity, None)
         .await
         .expect("complete")
         .expect("job exists");
     assert_eq!(completed.state, "completed");
     assert!(completed.completed_at.is_some());
+    assert_eq!(
+        completed.last_error, None,
+        "no reason clears the error field"
+    );
     assert_eq!(completed.cursor_message_id.as_deref(), Some("M2"));
     assert_eq!(completed.pages, 2);
     assert_eq!(completed.added, 7);
