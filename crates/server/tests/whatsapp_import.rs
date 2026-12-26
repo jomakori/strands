@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use strands_api_types::{
     IdentityState, ImportJob, ImportJobAccepted, ImportJobIssueLevel, ImportJobStatus,
-    WhatsAppAddChat, WhatsAppAllowlist, WhatsAppLinkState, WhatsAppMembers, WhatsAppMembersRequest,
-    WhatsAppMembersState, WhatsAppStatus,
+    WhatsAppAddChat, WhatsAppAllowlist, WhatsAppChatBackfill, WhatsAppLinkState, WhatsAppMembers,
+    WhatsAppMembersRequest, WhatsAppMembersState, WhatsAppStatus,
 };
 use strands_core::{Registry as CoreRegistry, UserId};
 use strands_server::app::{AppState, router};
@@ -895,6 +895,47 @@ impl Harness {
             .await
             .expect("router response")
             .status()
+    }
+
+    /// Press the retry action for a chat, returning the raw response without
+    /// asserting success — callers that expect a refusal need the body.
+    async fn retry_backfill_response(&self, user: &User, body: &str) -> (StatusCode, Vec<u8>) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/whatsapp/backfill/retry")
+            .header(header::COOKIE, &user.cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .expect("build retry request");
+        let response = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("read retry body");
+        (status, bytes.to_vec())
+    }
+
+    /// Press the retry action for a chat, asserting it succeeds.
+    async fn retry_backfill(&self, user: &User, body: &str) -> (StatusCode, WhatsAppStatus) {
+        let (status, bytes) = self.retry_backfill_response(user, body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "retry backfill failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let status_body = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            panic!(
+                "decode retry status ({status}): {error}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, status_body)
     }
 }
 
@@ -3407,4 +3448,437 @@ async fn sync_failure_fails_connect_phase_and_reports_needs_attention() {
             && issue.message.contains("phone offline")
     }));
     assert_eq!(note_count(&harness.pool, user.id).await, 0);
+}
+
+// --- Per-chat history backfill (STRD-96) ------------------------------------
+//
+// `WhatsAppChatBackfill` summarizes `whatsapp_backfill_jobs` by identity. These
+// tests drive the store directly to seed job state (the pager itself is out of
+// scope here) and check the route layer: `GET /api/v1/whatsapp`,
+// `PUT /api/v1/whatsapp/allowlist`, and `POST /api/v1/whatsapp/backfill/retry`.
+
+#[tokio::test]
+async fn status_reports_idle_backfill_default_for_a_chat_with_no_job() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+    session.chats.lock().expect("chats lock").push(ChatSummary {
+        jid: Jid::parse(ALLOWED).expect("valid jid"),
+        display_name: Some("Ana".to_owned()),
+        is_group: false,
+    });
+
+    let (status, body) = harness.status(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.chats.len(), 1, "the one reported chat is listed");
+    let chat = &body.chats[0];
+    assert_eq!(chat.id, "pn:15550100");
+    assert_eq!(
+        chat.backfill,
+        WhatsAppChatBackfill::default(),
+        "no job has ever run for this chat, so it reports the idle default"
+    );
+    assert_eq!(chat.backfill.state, "idle");
+    assert_eq!(
+        chat.messages.total, 0,
+        "nothing has been archived or buffered yet"
+    );
+}
+
+#[tokio::test]
+async fn status_attaches_backfill_job_to_a_merged_alias_identity_once() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+    let pn = "15551234567@s.whatsapp.net";
+    let lid = "12345@lid";
+    session.chats.lock().expect("chats lock").extend([
+        ChatSummary {
+            jid: Jid::parse(pn).expect("valid pn jid"),
+            display_name: Some("Phone Name".to_owned()),
+            is_group: false,
+        },
+        ChatSummary {
+            jid: Jid::parse(lid).expect("valid lid jid"),
+            display_name: Some("LID Name".to_owned()),
+            is_group: false,
+        },
+    ]);
+    sqlx::query(
+        "INSERT INTO whatsapp_aliases (user_id, lid_jid, pn_jid, source) \
+         VALUES ($1, '12345@lid', '15551234567@s.whatsapp.net', 'lid_lookup')",
+    )
+    .bind(user.id)
+    .execute(&harness.pool)
+    .await
+    .expect("seed alias mapping");
+
+    // The job is enqueued under the PN alias; the merged identity is keyed the
+    // same way, so one job must show up on the one merged row, not two.
+    let identity_id = "pn:15551234567";
+    strands_server::whatsapp::store::enqueue_backfill_job(&harness.pool, user.id, identity_id, pn)
+        .await
+        .expect("enqueue backfill job");
+    strands_server::whatsapp::store::advance_backfill_page(
+        &harness.pool,
+        user.id,
+        identity_id,
+        strands_server::whatsapp::store::BackfillPageAdvance {
+            cursor_jid: pn,
+            cursor_message_id: "H1",
+            cursor_from_me: false,
+            cursor_sent_at_ms: Utc
+                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid timestamp")
+                .timestamp_millis(),
+            added_delta: 7,
+        },
+    )
+    .await
+    .expect("advance backfill page");
+    strands_server::whatsapp::store::error_backfill_job(
+        &harness.pool,
+        user.id,
+        identity_id,
+        "page timed out",
+    )
+    .await
+    .expect("mark job errored");
+
+    let (status, body) = harness.status(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.chats.len(), 1, "LID and PN are one identity row");
+    let identity = &body.chats[0];
+    assert_eq!(identity.id, identity_id);
+    assert_eq!(identity.backfill.state, "error");
+    assert_eq!(identity.backfill.pages, 1);
+    assert_eq!(identity.backfill.added, 7);
+    assert_eq!(
+        identity.backfill.last_error.as_deref(),
+        Some("page timed out")
+    );
+}
+
+#[tokio::test]
+async fn allowlist_put_enqueues_backfill_job_and_repeat_selection_is_idempotent() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+    session.chats.lock().expect("chats lock").push(ChatSummary {
+        jid: Jid::parse(ALLOWED).expect("valid jid"),
+        display_name: Some("Ana".to_owned()),
+        is_group: false,
+    });
+
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED]).await,
+        StatusCode::OK
+    );
+    let identity_id = "pn:15550100";
+    let jobs = strands_server::whatsapp::store::backfill_jobs(&harness.pool, user.id)
+        .await
+        .expect("read backfill jobs");
+    assert_eq!(jobs.len(), 1, "selecting the chat enqueues exactly one job");
+    assert_eq!(jobs[0].identity_id, identity_id);
+    assert_eq!(jobs[0].state, "queued");
+
+    // Simulate the pager having made progress before the repeat selection.
+    strands_server::whatsapp::store::advance_backfill_page(
+        &harness.pool,
+        user.id,
+        identity_id,
+        strands_server::whatsapp::store::BackfillPageAdvance {
+            cursor_jid: ALLOWED,
+            cursor_message_id: "H1",
+            cursor_from_me: false,
+            cursor_sent_at_ms: Utc
+                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid timestamp")
+                .timestamp_millis(),
+            added_delta: 10,
+        },
+    )
+    .await
+    .expect("advance backfill page");
+
+    // Selecting the same chat again must not spawn a second job or reset progress.
+    assert_eq!(
+        harness.set_allowlist(&user, &[ALLOWED]).await,
+        StatusCode::OK
+    );
+    let jobs = strands_server::whatsapp::store::backfill_jobs(&harness.pool, user.id)
+        .await
+        .expect("read backfill jobs after repeat selection");
+    assert_eq!(
+        jobs.len(),
+        1,
+        "repeat selection is idempotent: still one job"
+    );
+    assert_eq!(
+        jobs[0].pages, 1,
+        "pager progress survives the repeat selection"
+    );
+    assert_eq!(
+        jobs[0].added, 10,
+        "added counter survives the repeat selection"
+    );
+
+    let (status, body) = harness.status(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    let chat = body
+        .chats
+        .iter()
+        .find(|chat| chat.id == identity_id)
+        .expect("chat listed");
+    assert_eq!(chat.backfill.pages, 1);
+    assert_eq!(chat.backfill.added, 10);
+}
+
+#[tokio::test]
+async fn backfill_retry_resumes_from_saved_cursor_but_leaves_a_completed_job_alone() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let _session = harness.open_session(&user).await;
+
+    let paused_id = "pn:15550100";
+    let completed_id = "jid:120363@g.us";
+    strands_server::whatsapp::store::enqueue_backfill_job(
+        &harness.pool,
+        user.id,
+        paused_id,
+        ALLOWED,
+    )
+    .await
+    .expect("enqueue paused job");
+    strands_server::whatsapp::store::advance_backfill_page(
+        &harness.pool,
+        user.id,
+        paused_id,
+        strands_server::whatsapp::store::BackfillPageAdvance {
+            cursor_jid: ALLOWED,
+            cursor_message_id: "H1",
+            cursor_from_me: false,
+            cursor_sent_at_ms: Utc
+                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid timestamp")
+                .timestamp_millis(),
+            added_delta: 5,
+        },
+    )
+    .await
+    .expect("advance paused job");
+    strands_server::whatsapp::store::pause_backfill_job(&harness.pool, user.id, paused_id)
+        .await
+        .expect("pause job")
+        .expect("job exists");
+
+    strands_server::whatsapp::store::enqueue_backfill_job(
+        &harness.pool,
+        user.id,
+        completed_id,
+        "120363@g.us",
+    )
+    .await
+    .expect("enqueue completed job");
+    strands_server::whatsapp::store::advance_backfill_page(
+        &harness.pool,
+        user.id,
+        completed_id,
+        strands_server::whatsapp::store::BackfillPageAdvance {
+            cursor_jid: "120363@g.us",
+            cursor_message_id: "G1",
+            cursor_from_me: false,
+            cursor_sent_at_ms: Utc
+                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid timestamp")
+                .timestamp_millis(),
+            added_delta: 20,
+        },
+    )
+    .await
+    .expect("advance completed job");
+    strands_server::whatsapp::store::complete_backfill_job(
+        &harness.pool,
+        user.id,
+        completed_id,
+        None,
+    )
+    .await
+    .expect("complete job")
+    .expect("job exists");
+
+    let body = serde_json::to_string(&strands_api_types::WhatsAppBackfillRetry {
+        identity: Some(paused_id.to_owned()),
+        jid: None,
+    })
+    .expect("encode retry body");
+    let (status, _) = harness.retry_backfill(&user, &body).await;
+    assert_eq!(status, StatusCode::OK);
+    let jobs = strands_server::whatsapp::store::backfill_jobs(&harness.pool, user.id)
+        .await
+        .expect("read jobs after retry");
+    let resumed = jobs
+        .iter()
+        .find(|job| job.identity_id == paused_id)
+        .expect("paused job still there");
+    assert_eq!(resumed.state, "queued", "retry requeues the paused job");
+    assert_eq!(resumed.pages, 1, "retry keeps the saved page count");
+    assert_eq!(resumed.added, 5, "retry keeps the saved added count");
+    assert_eq!(resumed.last_error, None);
+
+    let body = serde_json::to_string(&strands_api_types::WhatsAppBackfillRetry {
+        identity: Some(completed_id.to_owned()),
+        jid: None,
+    })
+    .expect("encode retry body");
+    let (status, _) = harness.retry_backfill(&user, &body).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "retrying a completed job is not an error"
+    );
+    let jobs = strands_server::whatsapp::store::backfill_jobs(&harness.pool, user.id)
+        .await
+        .expect("read jobs after retrying completed job");
+    let untouched = jobs
+        .iter()
+        .find(|job| job.identity_id == completed_id)
+        .expect("completed job still there");
+    assert_eq!(
+        untouched.state, "completed",
+        "a completed job is not reset by retry"
+    );
+    assert_eq!(untouched.pages, 1);
+    assert_eq!(untouched.added, 20);
+}
+
+#[tokio::test]
+async fn backfill_error_on_one_chat_does_not_bleed_into_another_chats_status() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user = harness.user().await;
+    let session = harness.open_session(&user).await;
+    session.chats.lock().expect("chats lock").extend([
+        ChatSummary {
+            jid: Jid::parse(ALLOWED).expect("valid jid"),
+            display_name: Some("Chat A".to_owned()),
+            is_group: false,
+        },
+        ChatSummary {
+            jid: Jid::parse(OTHER).expect("valid jid"),
+            display_name: Some("Chat B".to_owned()),
+            is_group: false,
+        },
+    ]);
+
+    let chat_a = "pn:15550100";
+    let chat_b = "pn:15550200";
+    strands_server::whatsapp::store::enqueue_backfill_job(&harness.pool, user.id, chat_a, ALLOWED)
+        .await
+        .expect("enqueue A");
+    strands_server::whatsapp::store::enqueue_backfill_job(&harness.pool, user.id, chat_b, OTHER)
+        .await
+        .expect("enqueue B");
+    strands_server::whatsapp::store::error_backfill_job(&harness.pool, user.id, chat_a, "A failed")
+        .await
+        .expect("error A");
+
+    let (status, body) = harness.status(&user).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.chats.len(), 2);
+    let a = body
+        .chats
+        .iter()
+        .find(|chat| chat.id == chat_a)
+        .expect("chat A");
+    let b = body
+        .chats
+        .iter()
+        .find(|chat| chat.id == chat_b)
+        .expect("chat B");
+    assert_eq!(a.backfill.state, "error");
+    assert_eq!(a.backfill.last_error.as_deref(), Some("A failed"));
+    assert_eq!(
+        b.backfill.state, "queued",
+        "B's state is unaffected by A's failure"
+    );
+    assert_eq!(b.backfill.last_error, None, "B carries no error from A");
+}
+
+#[tokio::test]
+async fn backfill_status_and_retry_are_scoped_per_user() {
+    let Some(harness) = Harness::connect().await else {
+        return;
+    };
+    let user_a = harness.user().await;
+    let user_b = harness.user().await;
+    let session_a = harness.open_session(&user_a).await;
+    session_a
+        .chats
+        .lock()
+        .expect("chats lock")
+        .push(ChatSummary {
+            jid: Jid::parse(ALLOWED).expect("valid jid"),
+            display_name: Some("Ana".to_owned()),
+            is_group: false,
+        });
+    let _session_b = harness.open_session(&user_b).await;
+
+    let identity_a = "pn:15550100";
+    strands_server::whatsapp::store::enqueue_backfill_job(
+        &harness.pool,
+        user_a.id,
+        identity_a,
+        ALLOWED,
+    )
+    .await
+    .expect("enqueue A's job");
+    strands_server::whatsapp::store::pause_backfill_job(&harness.pool, user_a.id, identity_a)
+        .await
+        .expect("pause A's job")
+        .expect("job exists");
+
+    let (status, body_b) = harness.status(&user_b).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body_b.chats.iter().all(|chat| chat.id != identity_a),
+        "user B's status must not show user A's chat or job"
+    );
+
+    let retry_body = serde_json::to_string(&strands_api_types::WhatsAppBackfillRetry {
+        identity: Some(identity_a.to_owned()),
+        jid: None,
+    })
+    .expect("encode retry body");
+    let (retry_status, _) = harness.retry_backfill_response(&user_b, &retry_body).await;
+    assert_eq!(
+        retry_status,
+        StatusCode::NOT_FOUND,
+        "user B cannot retry user A's backfill job"
+    );
+
+    let (status, body_a) = harness.status(&user_a).await;
+    assert_eq!(status, StatusCode::OK);
+    let chat_a = body_a
+        .chats
+        .iter()
+        .find(|chat| chat.id == identity_a)
+        .expect("A's chat listed for A");
+    assert_eq!(
+        chat_a.backfill.state, "paused",
+        "A's own status still shows the job"
+    );
 }

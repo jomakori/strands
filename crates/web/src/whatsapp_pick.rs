@@ -1082,6 +1082,7 @@ mod tests {
             buffered_messages: 0,
             messages: WhatsAppMessageCount::default(),
             members: WhatsAppMembers::default(),
+            backfill: Default::default(),
         }
     }
 
