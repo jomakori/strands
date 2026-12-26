@@ -37,7 +37,20 @@ type Chat = {
     error: string | null;
     members: unknown[];
   };
+  // Per-chat history backfill job (ticket STRD-97). A chat with no job yet
+  // reports the idle default, mirroring the server's `#[serde(default)]`.
+  backfill: {
+    state: string;
+    pages: number;
+    added: number;
+    last_error: string | null;
+  };
 };
+
+/** The idle default a chat reports before any backfill job has ever run. */
+function idleBackfill(): Chat["backfill"] {
+  return { state: "idle", pages: 0, added: 0, last_error: null };
+}
 
 type Member = {
   jid: string;
@@ -73,6 +86,7 @@ const chats: Chat[] = [
       error: null,
       members: [],
     },
+    backfill: idleBackfill(),
   },
   {
     id: ID_GROUP,
@@ -91,6 +105,7 @@ const chats: Chat[] = [
       error: null,
       members: [],
     },
+    backfill: idleBackfill(),
   },
 ];
 
@@ -112,6 +127,7 @@ function mergedIdentity(): Chat {
       error: null,
       members: [],
     },
+    backfill: idleBackfill(),
   };
 }
 
@@ -133,6 +149,58 @@ function unmappedIdentity(): Chat {
       error: null,
       members: [],
     },
+    backfill: idleBackfill(),
+  };
+}
+
+/** A chat with no messages yet (ticket STRD-97): still listed, `allowed=false`, and its
+ * backfill row is replaced by the "select to backfill" hint rather than a job summary. */
+function zeroMessageIdentity(overrides: Partial<Chat> = {}): Chat {
+  return {
+    id: "pn:15559990000",
+    display_name: "New Contact",
+    is_group: false,
+    phone_numbers: ["15559990000"],
+    aliases: ["15559990000@s.whatsapp.net"],
+    allowed: false,
+    identity_state: "resolved",
+    buffered_messages: 0,
+    messages: { imported: 0, pending: 0, total: 0 },
+    members: {
+      state: "not_applicable",
+      count: null,
+      fetched_at: null,
+      error: null,
+      members: [],
+    },
+    backfill: idleBackfill(),
+    ...overrides,
+  };
+}
+
+/** A chat with a live or finished backfill job (ticket STRD-97): allowed and with
+ * some history already, so `should_show_backfill` renders the job summary branch
+ * rather than the zero-message hint. */
+function backfillChat(overrides: Partial<Chat> = {}): Chat {
+  return {
+    id: ID_DIRECT,
+    display_name: "Sam Okonkwo",
+    is_group: false,
+    phone_numbers: ["15550001111"],
+    aliases: [JID_DIRECT],
+    allowed: true,
+    identity_state: "resolved",
+    buffered_messages: 0,
+    messages: { imported: 40, pending: 0, total: 40 },
+    members: {
+      state: "not_applicable",
+      count: null,
+      fetched_at: null,
+      error: null,
+      members: [],
+    },
+    backfill: idleBackfill(),
+    ...overrides,
   };
 }
 
@@ -172,6 +240,12 @@ async function stubApi(
     members?: (jid: string) => Roster;
     onImport?: (seen: string[]) => void;
     sync?: { status: number; body: unknown };
+    // Ticket STRD-97: the status snapshot the retry route should return after
+    // a successful retry (defaults to the current rows unchanged).
+    onRetry?: (body: { identity?: string; jid?: string }, rows: Chat[]) => Chat[] | void;
+    // Ticket STRD-97: delay the retry response so a spec can observe the
+    // button's transient "Retrying…"/disabled state before it resolves.
+    retryDelayMs?: number;
   } = {},
 ) {
   const rows = options.rows ?? (() => chats);
@@ -227,6 +301,7 @@ async function stubApi(
           error: null,
           members: [],
         },
+        backfill: idleBackfill(),
       };
       addedRows.push(added);
       for (const alias of added.aliases) allowlist.add(alias);
@@ -257,6 +332,17 @@ async function stubApi(
       seen.push("import");
       options.onImport?.(seen);
       return json(route, { job_id: "00000000-0000-4000-8000-000000000001" }, 202);
+    }
+
+    if (path.endsWith("/whatsapp/backfill/retry") && request.method() === "POST") {
+      const body = request.postDataJSON() as { identity?: string; jid?: string };
+      seen.push(`backfill-retry ${body.identity ?? body.jid ?? ""}`);
+      if (options.retryDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs));
+      }
+      const refreshed = options.onRetry?.(body, currentRows());
+      if (refreshed) return json(route, status(refreshed, allowlist));
+      return json(route, status(currentRows(), allowlist));
     }
 
     return route.fulfill({ status: 404, body: "unexpected request" });
@@ -678,6 +764,209 @@ test.describe("whatsapp conversation picker", () => {
     expect(seen).toEqual([]);
   });
 
+  // --- Per-chat history backfill (ticket STRD-97) ---------------------------------------
+
+  test("a running backfill shows progress copy, page/added meta, and the track — no percent", async ({
+    page,
+  }) => {
+    const running = [
+      backfillChat({ backfill: { state: "running", pages: 3, added: 54, last_error: null } }),
+    ];
+    await stubApi(page, { rows: () => running });
+    await openPicker(page);
+
+    const row = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_DIRECT}"]`);
+    const backfill = row.locator('[data-testid="wa-row-backfill"]');
+    await expect(backfill).toHaveAttribute("data-state", "running");
+    await expect(backfill.locator('[data-testid="wa-backfill-title"]')).toHaveText(
+      "Backfilling older messages…",
+    );
+    await expect(backfill.locator('[data-testid="wa-backfill-meta"]')).toHaveText(
+      "Page 3 · 54 added",
+    );
+    await expect(backfill.locator(".wa-row-backfill-track")).toBeVisible();
+    await expect(backfill.locator(".wa-row-backfill-fill")).toBeVisible();
+    await expect(backfill).not.toContainText("%");
+  });
+
+  test("a queued backfill shows queued copy with the same progress chrome", async ({ page }) => {
+    const queued = [
+      backfillChat({ backfill: { state: "queued", pages: 0, added: 0, last_error: null } }),
+    ];
+    await stubApi(page, { rows: () => queued });
+    await openPicker(page);
+
+    const row = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_DIRECT}"]`);
+    const backfill = row.locator('[data-testid="wa-row-backfill"]');
+    await expect(backfill).toHaveAttribute("data-state", "queued");
+    await expect(backfill.locator('[data-testid="wa-backfill-title"]')).toHaveText(
+      "Queued to backfill older messages…",
+    );
+    await expect(backfill.locator('[data-testid="wa-backfill-meta"]')).toHaveText(
+      "Page 0 · 0 added",
+    );
+    await expect(backfill.locator(".wa-row-backfill-track")).toBeVisible();
+    await expect(backfill).not.toContainText("%");
+  });
+
+  test("a completed backfill reports the total added and pages with no progress chrome", async ({
+    page,
+  }) => {
+    const completed = [
+      backfillChat({ backfill: { state: "completed", pages: 7, added: 212, last_error: null } }),
+    ];
+    await stubApi(page, { rows: () => completed });
+    await openPicker(page);
+
+    const row = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_DIRECT}"]`);
+    const backfill = row.locator('[data-testid="wa-row-backfill"]');
+    await expect(backfill).toHaveAttribute("data-state", "completed");
+    await expect(backfill.locator('[data-testid="wa-backfill-title"]')).toContainText(
+      "History up to date",
+    );
+    await expect(backfill.locator('[data-testid="wa-backfill-meta"]')).toHaveText(
+      "212 added · 7 pages",
+    );
+    await expect(backfill.locator(".wa-row-backfill-track")).toHaveCount(0);
+  });
+
+  test("a paused backfill shows the error, offers Retry, and re-renders the refreshed status", async ({
+    page,
+  }) => {
+    // The component discards the retry POST's own response body and refetches
+    // `GET /whatsapp` on success (see `retry_backfill`'s `onchanged.call(())`), so the
+    // "refreshed render" has to come from `rows()` returning new data on that later
+    // read, not from `onRetry`'s return value alone.
+    let currentChats: Chat[] = [
+      backfillChat({ backfill: { state: "error", pages: 2, added: 30, last_error: "page timed out" } }),
+    ];
+    const seen = await stubApi(page, {
+      rows: () => currentChats,
+      onRetry: (body) => {
+        expect(body.identity ?? body.jid).toBe(ID_DIRECT);
+        currentChats = [
+          backfillChat({ backfill: { state: "completed", pages: 3, added: 60, last_error: null } }),
+        ];
+        return currentChats;
+      },
+    });
+    await openPicker(page);
+
+    const row = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_DIRECT}"]`);
+    const backfill = row.locator('[data-testid="wa-row-backfill"]');
+    await expect(backfill).toHaveAttribute("data-state", "error");
+    await expect(backfill.locator('[data-testid="wa-backfill-title"]')).toContainText(
+      "page timed out",
+    );
+    await expect(backfill.locator('[data-testid="wa-backfill-note"]')).toHaveText(
+      "Older pages kept. Nothing already imported was removed.",
+    );
+    const retry = backfill.locator('[data-testid="wa-backfill-retry"]');
+    await expect(retry).toHaveText("Retry backfill");
+
+    await retry.click();
+    await expect(backfill).toHaveAttribute("data-state", "completed", { timeout: 4_000 });
+    await expect(backfill.locator('[data-testid="wa-backfill-title"]')).toContainText(
+      "History up to date",
+    );
+    expect(seen).toContain(`backfill-retry ${ID_DIRECT}`);
+  });
+
+  test("the retry button disables while the retry request is in flight", async ({ page }) => {
+    // Same stale-closure concern as the previous test: `rows()` must return the
+    // post-retry state once the component's follow-up GET lands.
+    let currentChats: Chat[] = [
+      backfillChat({ backfill: { state: "paused", pages: 2, added: 30, last_error: "connection reset" } }),
+    ];
+    await stubApi(page, {
+      rows: () => currentChats,
+      retryDelayMs: 500,
+      onRetry: () => {
+        currentChats = [
+          backfillChat({ backfill: { state: "completed", pages: 3, added: 60, last_error: null } }),
+        ];
+        return currentChats;
+      },
+    });
+    await openPicker(page);
+
+    const row = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_DIRECT}"]`);
+    const retry = row.locator('[data-testid="wa-backfill-retry"]');
+    await retry.click();
+    await expect(retry).toBeDisabled();
+    await expect(retry).toHaveText("Retrying…");
+    // Once the refreshed (completed) status lands the retry button disappears entirely.
+    await expect(retry).toHaveCount(0, { timeout: 4_000 });
+  });
+
+  test("a zero-message chat stays listed with the backfill hint and can be picked", async ({
+    page,
+  }) => {
+    const rows = [backfillChat(), zeroMessageIdentity()];
+    const seen = await stubApi(page, { rows: () => rows, allowlist: [JID_DIRECT] });
+    await openPicker(page);
+
+    const zeroId = "pn:15559990000";
+    const zeroRow = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${zeroId}"]`);
+    await expect(zeroRow).toBeVisible();
+    await expect(zeroRow).toHaveAttribute("aria-checked", "false");
+    await expect(zeroRow.locator('[data-testid="wa-backfill-hint"]')).toHaveText(
+      "Select this chat to backfill its history",
+    );
+
+    // Keyboard, not a pointer click: the row's backfill block carries its own
+    // `event.stop_propagation()`, so a click landing on the hint text would never
+    // reach the row's own toggle handler. Enter on the focused row is the pattern
+    // the suite already trusts for this (see the "narrows the list" test above).
+    await zeroRow.focus();
+    await zeroRow.press("Enter");
+    await expect(zeroRow).toHaveAttribute("aria-checked", "true");
+    await expect
+      .poll(() =>
+        seen.some(
+          (entry) => entry.startsWith("allowlist") && entry.includes("15559990000@s.whatsapp.net"),
+        ),
+      )
+      .toBe(true);
+  });
+
+  test("an already-allowed zero-message chat stays checked, shows no hint, and unpicks normally", async ({
+    page,
+  }) => {
+    const allowedZero = zeroMessageIdentity({ allowed: true });
+    const rows = [backfillChat(), allowedZero];
+    const seen = await stubApi(page, {
+      rows: () => rows,
+      allowlist: [JID_DIRECT, "15559990000@s.whatsapp.net"],
+    });
+    await openPicker(page);
+
+    const zeroId = "pn:15559990000";
+    const zeroRow = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${zeroId}"]`);
+    await expect(zeroRow).toHaveAttribute("aria-checked", "true");
+    // Allowed zero-message chats skip the "select to backfill" hint (no job to report either).
+    await expect(zeroRow.locator('[data-testid="wa-backfill-hint"]')).toHaveCount(0);
+
+    await zeroRow.click();
+    await expect(zeroRow).toHaveAttribute("aria-checked", "false");
+    await expect
+      .poll(() =>
+        seen.some((entry) => entry.startsWith("allowlist") && !entry.includes("15559990000")),
+      )
+      .toBe(true);
+  });
+
+  test("a chat with pending messages shows the pending count in its row label", async ({ page }) => {
+    const pending = [backfillChat({ messages: { imported: 30, pending: 10, total: 40 } })];
+    await stubApi(page, { rows: () => pending });
+    await openPicker(page);
+
+    const row = page.locator(`[data-testid="wa-chat-row"][data-identity-id="${ID_DIRECT}"]`);
+    await expect(row.locator('[data-testid="wa-chat-messages"]')).toHaveText(
+      "40 messages · 10 pending",
+    );
+  });
+
   test("captures the picker at desktop and phone widths", async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-1440", "one capture set, both widths in it");
     await stubApi(page);
@@ -692,6 +981,50 @@ test.describe("whatsapp conversation picker", () => {
     await page.locator('[data-testid="wa-chat-row"]').first().scrollIntoViewIfNeeded();
     await page.screenshot({
       path: "captures/whatsapp-choose-chats-mobile.png",
+      fullPage: true,
+    });
+  });
+
+  test("captures per-chat backfill states at desktop and phone widths", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-1440", "one capture set, both widths in it");
+    const rows = [
+      backfillChat({
+        backfill: { state: "running", pages: 3, added: 120, last_error: null },
+      }),
+      backfillChat({
+        id: "pn:15550002222",
+        display_name: "Mara Lindqvist",
+        phone_numbers: ["15550002222"],
+        aliases: ["15550002222@s.whatsapp.net"],
+        backfill: { state: "completed", pages: 5, added: 210, last_error: null },
+      }),
+      backfillChat({
+        id: "pn:15550003333",
+        display_name: "Team Standup",
+        is_group: true,
+        phone_numbers: [],
+        aliases: ["15550003333@g.us"],
+        backfill: {
+          state: "error",
+          pages: 2,
+          added: 30,
+          last_error: "Could not fetch older messages (timeout)",
+        },
+      }),
+      zeroMessageIdentity(),
+    ];
+    await stubApi(page, { rows: () => rows });
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openPicker(page);
+    await page.screenshot({
+      path: "../docs/media/ui/whatsapp-backfill-desktop-1440.png",
+      fullPage: true,
+    });
+
+    await page.setViewportSize({ width: 390, height: 1400 });
+    await page.locator('[data-testid="wa-chat-row"]').first().scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: "../docs/media/ui/whatsapp-backfill-mobile-390.png",
       fullPage: true,
     });
   });
